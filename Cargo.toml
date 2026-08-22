@@ -11,9 +11,14 @@ description = "PopCap RSBPatch container and VCDIFF encoder/decoder"
 keywords = ["popcap", "rsb", "patch", "vcdiff"]
 categories = ["compression", "encoding", "game-development"]
 
+[features]
+default = ["rsb"]
+rsb = ["dep:rsb-archive"]
+
 [dependencies]
 byteorder = "1.5"
-md-5 = "0.10"
+md-5 = "0.11"
+rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive.git", rev = "d70a75a2697a6b4aca650c8b718ec3e89f26f362", optional = true }
 thiserror = "2"
 
 [package.metadata.docs.rs]

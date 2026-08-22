@@ -1,7 +1,6 @@
 use std::io::{Read, Write};
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use md5::{Digest, Md5};
 
 use crate::{PacketPatch, PatchError, RSB_PATCH_MAGIC, RSB_PATCH_VERSION, Result, RsbPatch};
 
@@ -9,27 +8,57 @@ const PACKAGE_CONSTANT: u32 = 2;
 const PACKAGE_RESERVED: u32 = 0;
 const PACKET_NAME_SIZE: usize = 128;
 
-pub fn md5_hash(data: &[u8]) -> [u8; 16] {
-    Md5::digest(data).into()
+/// Resource limits used while parsing an untrusted RSBP container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContainerDecodeOptions {
+    /// Maximum number of packet records accepted from one container.
+    pub max_packet_count: usize,
+    /// Maximum byte length of any individual VCDIFF payload.
+    pub max_delta_size: usize,
+    /// Maximum combined byte length of all VCDIFF payloads.
+    pub max_total_delta_size: usize,
 }
 
-pub fn verify_hash(context: impl Into<String>, data: &[u8], expected: [u8; 16]) -> Result<()> {
-    let actual = md5_hash(data);
-    if actual != expected {
-        return Err(PatchError::HashMismatch {
-            context: context.into(),
-            expected: hex(&expected),
-            actual: hex(&actual),
-        });
+impl ContainerDecodeOptions {
+    /// Construct explicit RSBP parsing limits.
+    pub const fn new(
+        max_packet_count: usize,
+        max_delta_size: usize,
+        max_total_delta_size: usize,
+    ) -> Self {
+        Self {
+            max_packet_count,
+            max_delta_size,
+            max_total_delta_size,
+        }
     }
-    Ok(())
+
+    /// Limits compatible with Twinning's signed 32-bit VCDIFF output bound.
+    pub const fn twinning() -> Self {
+        Self::new(1_000_000, 0x7FFF_FFFF, 0x7FFF_FFFF)
+    }
+}
+
+impl Default for ContainerDecodeOptions {
+    fn default() -> Self {
+        Self::twinning()
+    }
 }
 
 pub(crate) fn read<R: Read>(mut reader: R) -> Result<RsbPatch> {
-    let mut magic = [0_u8; 4];
-    reader.read_exact(&mut magic)?;
-    if magic != RSB_PATCH_MAGIC {
-        return Err(PatchError::InvalidMagic { actual: magic });
+    read_with_options(&mut reader, ContainerDecodeOptions::default())
+}
+
+pub(crate) fn read_with_options<R: Read>(
+    mut reader: R,
+    options: ContainerDecodeOptions,
+) -> Result<RsbPatch> {
+    let mut magic_bytes = [0_u8; 4];
+    reader.read_exact(&mut magic_bytes)?;
+    if u32::from_le_bytes(magic_bytes) != RSB_PATCH_MAGIC {
+        return Err(PatchError::InvalidMagic {
+            actual: magic_bytes,
+        });
     }
 
     let version = reader.read_u32::<LittleEndian>()?;
@@ -54,16 +83,20 @@ pub(crate) fn read<R: Read>(mut reader: R) -> Result<RsbPatch> {
         information_patch_size,
     )?;
 
+    let packet_count = usize::try_from(packet_count).map_err(|_| PatchError::ValueOverflow {
+        field: "packet count",
+        value: usize::MAX,
+    })?;
+    enforce_limit("packet count", packet_count, options.max_packet_count)?;
+    let mut total_delta_size = 0_usize;
     let information_patch = read_patch(
         &mut reader,
         information_patch_exists,
         information_patch_size,
+        options,
+        &mut total_delta_size,
     )?;
-    let packet_capacity = usize::try_from(packet_count).map_err(|_| PatchError::ValueOverflow {
-        field: "packet count",
-        value: usize::MAX,
-    })?;
-    let mut packets = Vec::with_capacity(packet_capacity);
+    let mut packets = Vec::new();
     for _ in 0..packet_count {
         let patch_exists = read_flag(&mut reader, "packet patch")?;
         let patch_size = reader.read_u32::<LittleEndian>()?;
@@ -79,7 +112,13 @@ pub(crate) fn read<R: Read>(mut reader: R) -> Result<RsbPatch> {
 
         let mut packet_before_hash = [0_u8; 16];
         reader.read_exact(&mut packet_before_hash)?;
-        let patch = read_patch(&mut reader, patch_exists, patch_size)?;
+        let patch = read_patch(
+            &mut reader,
+            patch_exists,
+            patch_size,
+            options,
+            &mut total_delta_size,
+        )?;
         packets.push(PacketPatch {
             name,
             before_hash: packet_before_hash,
@@ -87,11 +126,10 @@ pub(crate) fn read<R: Read>(mut reader: R) -> Result<RsbPatch> {
         });
     }
 
-    let mut trailing = Vec::new();
-    reader.read_to_end(&mut trailing)?;
-    if !trailing.is_empty() {
+    let trailing = std::io::copy(&mut reader, &mut std::io::sink())?;
+    if trailing != 0 {
         return Err(PatchError::TrailingData {
-            bytes: trailing.len(),
+            bytes: usize::try_from(trailing).unwrap_or(usize::MAX),
         });
     }
 
@@ -112,7 +150,7 @@ pub(crate) fn write<W: Write>(mut writer: W, patch: &RsbPatch) -> Result<()> {
             value: patch.packets.len(),
         })?;
 
-    writer.write_all(&RSB_PATCH_MAGIC)?;
+    writer.write_u32::<LittleEndian>(RSB_PATCH_MAGIC)?;
     writer.write_u32::<LittleEndian>(RSB_PATCH_VERSION)?;
     writer.write_u32::<LittleEndian>(PACKAGE_CONSTANT)?;
     writer.write_u32::<LittleEndian>(patch.all_after_size)?;
@@ -175,13 +213,44 @@ fn validate_patch_state(field: &'static str, exists: bool, size: u32) -> Result<
     Ok(())
 }
 
-fn read_patch<R: Read>(reader: &mut R, exists: bool, size: u32) -> Result<Option<Vec<u8>>> {
+fn read_patch<R: Read>(
+    reader: &mut R,
+    exists: bool,
+    size: u32,
+    options: ContainerDecodeOptions,
+    total_size: &mut usize,
+) -> Result<Option<Vec<u8>>> {
     if !exists {
         return Ok(None);
     }
-    let mut patch = vec![0_u8; size as usize];
+    let size = size as usize;
+    enforce_limit("delta size", size, options.max_delta_size)?;
+    *total_size = total_size
+        .checked_add(size)
+        .ok_or(PatchError::ContainerLimitExceeded {
+            field: "total delta size",
+            limit: options.max_total_delta_size,
+            actual: usize::MAX,
+        })?;
+    enforce_limit(
+        "total delta size",
+        *total_size,
+        options.max_total_delta_size,
+    )?;
+    let mut patch = vec![0_u8; size];
     reader.read_exact(&mut patch)?;
     Ok(Some(patch))
+}
+
+fn enforce_limit(field: &'static str, actual: usize, limit: usize) -> Result<()> {
+    if actual > limit {
+        return Err(PatchError::ContainerLimitExceeded {
+            field,
+            limit,
+            actual,
+        });
+    }
+    Ok(())
 }
 
 fn optional_patch_size(field: &'static str, patch: &Option<Vec<u8>>) -> Result<u32> {
@@ -193,14 +262,4 @@ fn optional_patch_size(field: &'static str, patch: &Option<Vec<u8>>) -> Result<u
         }),
         None => Ok(0),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(output, "{byte:02X}");
-    }
-    output
 }

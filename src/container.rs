@@ -131,7 +131,7 @@ pub(crate) fn write<W: Write>(mut writer: W, patch: &RsbPatch) -> Result<()> {
         if name.contains(&0) {
             return Err(PatchError::PacketNameContainsNul);
         }
-        if name.len() >= PACKET_NAME_SIZE {
+        if name.len() > PACKET_NAME_SIZE {
             return Err(PatchError::PacketNameTooLong { length: name.len() });
         }
 

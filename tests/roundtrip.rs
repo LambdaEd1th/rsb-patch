@@ -168,6 +168,21 @@ fn verifies_md5_before_applying_a_patch() {
     ));
 }
 
+#[test]
+fn preserves_a_full_width_packet_name() {
+    let packet_name = "P".repeat(128);
+    let patch = RsbPatch {
+        packets: vec![PacketPatch {
+            name: packet_name.clone(),
+            before_hash: md5_hash(&[]),
+            patch: None,
+        }],
+        ..RsbPatch::default()
+    };
+    let decoded = RsbPatch::read(patch.to_bytes().unwrap().as_slice()).unwrap();
+    assert_eq!(decoded.packets[0].name, packet_name);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delta_file(
     version: u8,

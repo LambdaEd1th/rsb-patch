@@ -24,7 +24,7 @@ pub enum PatchError {
     InvalidPacketName(#[from] std::string::FromUtf8Error),
     #[error("packet name contains an embedded NUL byte")]
     PacketNameContainsNul,
-    #[error("packet name is too long: {length} bytes, maximum is 127")]
+    #[error("packet name is too long: {length} bytes, maximum is 128")]
     PacketNameTooLong { length: usize },
     #[error("{field} does not fit the RSBPatch u32 field: {value}")]
     ValueOverflow { field: &'static str, value: usize },

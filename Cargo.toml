@@ -1,0 +1,20 @@
+[package]
+name = "rsb-patch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["ed1th"]
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/LambdaEd1th/rsb-patch"
+description = "PopCap RSBPatch container and VCDIFF encoder/decoder"
+keywords = ["popcap", "rsb", "patch", "vcdiff"]
+categories = ["compression", "encoding", "game-development"]
+
+[dependencies]
+byteorder = "1.5"
+md-5 = "0.10"
+thiserror = "2"
+
+[package.metadata.docs.rs]
+all-features = true

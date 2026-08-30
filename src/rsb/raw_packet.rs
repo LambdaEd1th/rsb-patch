@@ -136,6 +136,12 @@ fn append_section(
         .map_err(|_| invalid(format!("{name} stored size does not fit in memory")))?;
     let original_size = usize::try_from(original_size)
         .map_err(|_| invalid(format!("{name} original size does not fit in memory")))?;
+    // Empty RSG sections have no zlib stream even when the packet-level flag
+    // marks that section type as compressed. Match rsb-archive's packet reader
+    // and do not ask the decoder to consume an empty input.
+    if original_size == 0 {
+        return Ok(());
+    }
     let stored = checked_range(packet, offset, stored_size, name)?;
     if compressed {
         output.extend_from_slice(&decompress_zlib_exact(stored, original_size)?);

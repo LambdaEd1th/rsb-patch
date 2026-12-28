@@ -1,6 +1,6 @@
 [package]
 name = "rsb-patch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["ed1th"]
 readme = "README.md"
@@ -15,10 +15,10 @@ default = ["rsb"]
 rsb = ["dep:rsb-archive"]
 
 [dependencies]
-byteorder = "1.5.0"
+byteorder = "1.5.1"
 md-5 = "0.11.0"
-rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive.git", tag = "v0.1.1", optional = true }
-thiserror = "2.0.20"
+rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive.git", rev = "8f64de3232ac3f75d0d04e04eebf8575f729baca", optional = true }
+thiserror = "2.0.27"
 
 [package.metadata.docs.rs]
 all-features = true

@@ -2,11 +2,14 @@ use std::borrow::Cow;
 use std::io::Cursor;
 
 use byteorder::{ByteOrder, LittleEndian};
-use rsb_archive::{RSG_DATA_ALIGNMENT, RsgHeader, RsgPart, compress_rsg_zlib_with_level};
+use rsb_archive::{
+    RSG_DATA_ALIGNMENT, RsgCodec, RsgHeader, RsgPart, RsgProfile, compress_rsg_zlib_with_level,
+    compress_rsg_zstd,
+};
 
 use crate::Result;
 
-use super::{PacketPatchMode, invalid};
+use super::invalid;
 
 const SUPPORTED_RSG_VERSION: u32 = 4;
 const INFORMATION_OFFSET: usize = 20;
@@ -16,16 +19,15 @@ const TEXTURE_OFFSET: usize = 40;
 const TEXTURE_STORED_SIZE: usize = 44;
 const TWINNING_ZLIB_LEVEL: u32 = 9;
 
-pub(super) fn delta_input(packet: &[u8], mode: PacketPatchMode) -> Result<Cow<'_, [u8]>> {
-    match mode {
-        PacketPatchMode::Stored => Ok(Cow::Borrowed(packet)),
-        PacketPatchMode::Raw if packet.is_empty() => Ok(Cow::Borrowed(packet)),
-        PacketPatchMode::Raw => Ok(Cow::Owned(uncompress(packet)?)),
+pub(super) fn delta_input(packet: &[u8], profile: Option<RsgProfile>) -> Result<Cow<'_, [u8]>> {
+    match profile {
+        Some(profile) if !packet.is_empty() => Ok(Cow::Owned(uncompress(packet, profile)?)),
+        _ => Ok(Cow::Borrowed(packet)),
     }
 }
 
-pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
-    let header = read_header(raw)?;
+pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
+    let header = read_header(raw, profile)?;
     let information_size = usize::try_from(header.file_offset)
         .map_err(|_| invalid("RSG information size does not fit in memory"))?;
     let general_size = usize::try_from(header.part0_size)
@@ -48,17 +50,19 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     align(&mut output)?;
     let general_offset =
         u32::try_from(output.len()).map_err(|_| invalid("general section offset exceeds u32"))?;
-    let general_stored = stored_section(general, header.section(RsgPart::General).compressed)?;
+    let general_stored = stored_section(general, header.section(RsgPart::General).codec)?;
     let general_stored_size = u32::try_from(general_stored.len())
         .map_err(|_| invalid("general stored size exceeds u32"))?;
     output.extend_from_slice(&general_stored);
 
     let texture_offset =
         u32::try_from(output.len()).map_err(|_| invalid("texture section offset exceeds u32"))?;
-    let texture_stored = stored_section(
-        texture,
-        header.section(RsgPart::Texture).compressed && !texture.is_empty(),
-    )?;
+    // Twinning writes an empty zlib stream only for compressed general data.
+    let texture_stored = if texture.is_empty() {
+        Cow::Borrowed(texture)
+    } else {
+        stored_section(texture, header.section(RsgPart::Texture).codec)?
+    };
     let texture_stored_size = u32::try_from(texture_stored.len())
         .map_err(|_| invalid("texture stored size exceeds u32"))?;
     output.extend_from_slice(&texture_stored);
@@ -71,19 +75,16 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn stored_section(data: &[u8], compressed: bool) -> Result<Cow<'_, [u8]>> {
-    if compressed {
-        Ok(Cow::Owned(compress_rsg_zlib_with_level(
-            data,
-            TWINNING_ZLIB_LEVEL,
-        )?))
-    } else {
-        Ok(Cow::Borrowed(data))
-    }
+fn stored_section(data: &[u8], codec: RsgCodec) -> Result<Cow<'_, [u8]>> {
+    Ok(match codec {
+        RsgCodec::Raw => Cow::Borrowed(data),
+        RsgCodec::Zlib => Cow::Owned(compress_rsg_zlib_with_level(data, TWINNING_ZLIB_LEVEL)?),
+        RsgCodec::Zstd => Cow::Owned(compress_rsg_zstd(data)?),
+    })
 }
 
-fn uncompress(packet: &[u8]) -> Result<Vec<u8>> {
-    let header = read_header(packet)?;
+fn uncompress(packet: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
+    let header = read_header(packet, profile)?;
     let information_size = usize::try_from(header.file_offset)
         .map_err(|_| invalid("RSG information size does not fit in memory"))?;
     let mut output = packet
@@ -98,7 +99,7 @@ fn uncompress(packet: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn read_header(packet: &[u8]) -> Result<RsgHeader> {
+fn read_header(packet: &[u8], profile: RsgProfile) -> Result<RsgHeader> {
     let header = RsgHeader::read_from(&mut Cursor::new(packet))?;
     if header.version != SUPPORTED_RSG_VERSION {
         return Err(invalid(format!(
@@ -111,7 +112,7 @@ fn read_header(packet: &[u8]) -> Result<RsgHeader> {
             "RSG information section is shorter than its header",
         ));
     }
-    Ok(header)
+    Ok(header.with_profile(profile)?)
 }
 
 fn checked_range<'a>(data: &'a [u8], offset: usize, size: usize, name: &str) -> Result<&'a [u8]> {

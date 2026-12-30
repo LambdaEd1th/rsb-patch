@@ -10,6 +10,9 @@ pub fn create_archive_patch(
 ) -> Result<RsbPatch> {
     let before_archive = ArchiveView::parse(before, "source")?;
     let after_archive = ArchiveView::parse(after, "target")?;
+    let source_profile = before_archive.profile(before, options.packet_mode)?;
+    let target_profile = after_archive.profile(after, options.packet_mode)?;
+    let inferred_profile = after_archive.target_profile(source_profile);
     let before_by_name = index_packets(&before_archive.packets)?;
     let (before_hash, information_patch) = delta::create(
         before_archive.information,
@@ -25,8 +28,15 @@ pub fn create_archive_patch(
                 before_archive.packet_bytes(before, *index)
             })?;
         let target_stored = after_archive.packet_bytes_by_info(after, target_info)?;
-        let source = raw_packet::delta_input(source_stored, options.packet_mode)?;
-        let target = raw_packet::delta_input(target_stored, options.packet_mode)?;
+        if inferred_profile != target_profile
+            && rsb_archive::RsgHeader::read_from(&mut &target_stored[..])?.flags == 2
+        {
+            return Err(super::invalid(
+                "raw patch cannot distinguish the target's RSG compression profile; use stored mode",
+            ));
+        }
+        let source = raw_packet::delta_input(source_stored, source_profile)?;
+        let target = raw_packet::delta_input(target_stored, target_profile)?;
         let (before_hash, patch) = delta::create(source.as_ref(), target.as_ref(), options.vcdiff)?;
         packets.push(PacketPatch {
             name: target_info.name.clone(),

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use rsb_archive::{Rsb, RsbHeader, RsgInfo};
+use rsb_archive::{Rsb, RsbHeader, RsgInfo, RsgProfile};
 
 use crate::{PatchError, Result};
 
-use super::invalid;
+use super::{PacketPatchMode, invalid};
 
 const SUPPORTED_RSB_VERSION: u32 = 4;
 
@@ -43,6 +43,28 @@ impl<'a> ArchiveView<'a> {
             packets,
             header: archive.header,
             end,
+        })
+    }
+
+    /// Stored patches leave packets opaque. Raw patches resolve the profile
+    /// once, including packets with no texture marker of their own.
+    pub fn profile(&self, data: &[u8], mode: PacketPatchMode) -> Result<Option<RsgProfile>> {
+        if mode == PacketPatchMode::Stored {
+            return Ok(None);
+        }
+        Ok(Some(RsgProfile::detect(
+            &mut Cursor::new(data),
+            self.header.version,
+            &self.packets,
+            data.len() as u64,
+        )?))
+    }
+
+    /// A raw RSBP has only the target table and uncompressed sections.
+    /// When the table is ambiguous the source convention is inherited.
+    pub fn target_profile(&self, source: Option<RsgProfile>) -> Option<RsgProfile> {
+        source.map(|profile| {
+            RsgProfile::metadata_hint(self.header.version, &self.packets).unwrap_or(profile)
         })
     }
 

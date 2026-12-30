@@ -227,3 +227,124 @@ fn sample_archive() -> Vec<u8> {
     output.write_all(&packet).unwrap();
     output.into_inner()
 }
+
+fn china_archive(contents: &[u8], byte: u8, width: u32) -> Vec<u8> {
+    use rsb_archive::{Part1Extra, RsbPtxInfo, RsgProfile, rebuild_rsb_with_profile};
+    let height = 16;
+    rebuild_rsb_with_profile(
+        &sample_archive(),
+        &RsbArchiveEdit {
+            packets: vec![RsgPacketEdit {
+                packet_index: 0,
+                original_paths: vec!["DATA/OLD.RTON".into()],
+                name: "Sample_Common".into(),
+                version: 4,
+                compression_flags: 2,
+                files: vec![sample_file("DATA/OLD.RTON", contents)],
+            }],
+            added_packets: vec![RsgPacketAddition {
+                name: "Atlas".into(),
+                version: 4,
+                compression_flags: 2,
+                files: vec![UnpackedFile {
+                    path: "ATLAS.PTX".into(),
+                    data: vec![byte; (width * height * 4) as usize],
+                    is_part1: true,
+                    part1_info: Some(Part1Extra {
+                        id: 0,
+                        width,
+                        height,
+                    }),
+                }],
+                group: Some(RsgPacketGroup {
+                    name: "Atlas".into(),
+                    is_composite: false,
+                    category: ["0".into(), String::new()],
+                }),
+            }],
+            ptx_infos: Some(vec![RsbPtxInfo {
+                ptx_index: 0,
+                width: width as i32,
+                height: height as i32,
+                pitch: (width * 4) as i32,
+                format: 0,
+                alpha_size: None,
+                alpha_format: None,
+            }]),
+            ..Default::default()
+        },
+        RsgProfile::China,
+    )
+    .unwrap()
+}
+
+#[test]
+fn round_trips_raw_general_and_zstandard_textures_in_both_modes() {
+    let before = china_archive(b"original", 0x10, 16);
+    let inner = rsb_archive::compress_zlib(b"precompressed file").unwrap();
+    for (byte, width) in [(0x10, 16), (0x11, 16), (0x12, 256)] {
+        let after = china_archive(&inner, byte, width);
+        for (create, apply) in [
+            (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
+            (
+                ArchiveEncodeOptions::stored(),
+                ArchiveDecodeOptions::stored(),
+            ),
+        ] {
+            let patch = RsbPatch::create(&before, &after, create).unwrap();
+            assert_eq!(patch.packets[1].patch.is_none(), byte == 0x10);
+            let bytes = patch.to_bytes().unwrap();
+            let parsed = RsbPatch::read(bytes.as_slice()).unwrap();
+            let result = parsed.apply_to_archive(&before, apply).unwrap();
+            assert_eq!(result, after);
+        }
+    }
+}
+
+#[test]
+fn raw_patches_verify_unchanged_packets_and_keep_their_original_storage() {
+    let mut source = sample_archive();
+    // A legacy zlib packet can carry application-specific bytes after the stream.
+    *source.last_mut().unwrap() = 0x77;
+    let mut patch = RsbPatch::create(&source, &source, ArchiveEncodeOptions::raw()).unwrap();
+    assert!(patch.packets[0].patch.is_none());
+    let actual = patch
+        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .unwrap();
+    assert_eq!(
+        &actual[PACKET_OFFSET as usize..],
+        &source[PACKET_OFFSET as usize..]
+    );
+    patch.packets[0].before_hash[0] ^= 1;
+    assert!(
+        patch
+            .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+            .is_err()
+    );
+}
+
+#[test]
+fn crossing_profiles_requires_unambiguous_raw_target_metadata() {
+    let before = sample_archive();
+    let after = china_archive(b"ordinary file", 0x10, 256);
+    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
+    assert_eq!(
+        patch
+            .apply_to_archive(&before, ArchiveDecodeOptions::raw())
+            .unwrap(),
+        after
+    );
+
+    // A single padded 4 KiB frame has no identifying length change in the
+    // target table. The raw RSBP wire format carries no profile flag.
+    let equal = china_archive(b"ordinary file", 0x10, 16);
+    let error = RsbPatch::create(&before, &equal, ArchiveEncodeOptions::raw()).unwrap_err();
+    assert!(error.to_string().contains("stored mode"));
+    let stored = RsbPatch::create(&before, &equal, ArchiveEncodeOptions::stored()).unwrap();
+    assert_eq!(
+        stored
+            .apply_to_archive(&before, ArchiveDecodeOptions::stored())
+            .unwrap(),
+        equal
+    );
+}

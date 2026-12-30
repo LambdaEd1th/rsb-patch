@@ -1,6 +1,6 @@
 # rsb-patch
 
-`rsb-patch` is an independent pure Rust reader, writer, encoder, and decoder
+`rsb-patch` is an independent Rust reader, writer, encoder, and decoder
 for PopCap RSBPatch (`RSBP`) files. The semantic FourCC is `RSBP`
 (`0x52534250`, matching Twinning); its little-endian on-disk bytes are `PBSR`.
 It follows the package and packet record
@@ -101,10 +101,19 @@ remain available for source compatibility.
 `ArchiveEncodeOptions::raw()` and `ArchiveDecodeOptions::raw()` reproduce
 Twinning's `use_raw_packet` workflow. The archive codec interprets the RSG
 compression flags for each partition. A raw file may itself contain a zlib
-stream. Applying a raw patch recompresses the flagged partitions at level 9
-and updates the packet offsets, mirrored sizes and AutoPool allocations.
-Use stored mode for byte-exact reconstruction. Select the same mode at both
-ends because RSBP does not record it.
+stream. Applying a raw patch verifies unchanged packets and reuses their
+original stored bytes within the same profile. For changed packets it
+rebuilds offsets, mirrored sizes and AutoPool allocations. Standard packets
+retain level-9 zlib compression. PvZ2 China v4 packets keep ordinary data
+raw and use the texture codec selected by the flag, including Zstandard.
+
+RSBP records neither the packet mode nor a separate compression profile.
+Use the same mode at both ends. Raw application uses the target table and
+inherits the source profile for ambiguous sizes. Use stored mode for
+byte-exact reconstruction or when a profile change cannot be inferred.
+
+The default `rsb` feature builds libzstd through `rsb-archive`. WebAssembly
+builds need Clang and LLVM ar with wasm32 support.
 
 Disable default features if only the standalone RSBP/VCDIFF layer is needed:
 

@@ -1,4 +1,6 @@
-use crate::{PatchError, Result, RsbPatch, delta};
+use std::borrow::Cow;
+
+use crate::{PatchError, Result, RsbPatch, delta, verify_hash};
 
 use super::{
     ArchiveDecodeOptions, PacketPatchMode, invalid, raw_packet, view::ArchiveView,
@@ -26,6 +28,8 @@ pub fn apply_archive_patch(
             target: target_archive.packets.len(),
         });
     }
+    let source_profile = before_archive.profile(before, options.packet_mode)?;
+    let target_profile = target_archive.target_profile(source_profile);
     let before_by_name = index_packets(&before_archive.packets)?;
     let capacity = match options.packet_mode {
         PacketPatchMode::Stored => usize::try_from(patch.all_after_size)
@@ -53,17 +57,22 @@ pub fn apply_archive_patch(
             .map_or(Ok(&[][..]), |source_index| {
                 before_archive.packet_bytes(before, *source_index)
             })?;
-        let source = raw_packet::delta_input(source_stored, options.packet_mode)?;
-        let reconstructed = delta::apply(
-            format!("packet {}", packet_patch.name),
-            source.as_ref(),
-            packet_patch.before_hash,
-            packet_patch.patch.as_deref(),
-            options.vcdiff,
-        )?;
-        let stored = match options.packet_mode {
-            PacketPatchMode::Stored => reconstructed,
-            PacketPatchMode::Raw => raw_packet::compress(&reconstructed)?,
+        let source = raw_packet::delta_input(source_stored, source_profile)?;
+        let stored = if packet_patch.patch.is_none() && source_profile == target_profile {
+            // Hash the requested representation even when no VCDIFF is needed.
+            // Preserve the source frame, compression level and padding verbatim.
+            verify_hash(
+                format!("packet {}", packet_patch.name),
+                &source,
+                packet_patch.before_hash,
+            )?;
+            Cow::Borrowed(source_stored)
+        } else {
+            let reconstructed = packet_patch.apply_with_options(&source, options.vcdiff)?;
+            Cow::Owned(match target_profile {
+                Some(profile) => raw_packet::compress(&reconstructed, profile)?,
+                None => reconstructed,
+            })
         };
 
         if options.packet_mode == PacketPatchMode::Stored {
@@ -73,7 +82,7 @@ pub fn apply_archive_patch(
                 .map_err(|_| invalid("rebuilt RSB offset exceeds u32"))?;
             target_info.rsg_length =
                 u32::try_from(stored.len()).map_err(|_| invalid("rebuilt RSG size exceeds u32"))?;
-            let header = rsb_archive::RsgHeader::read_from(&mut stored.as_slice())?;
+            let header = rsb_archive::RsgHeader::read_from(&mut stored.as_ref())?;
             target_archive.header.update_packet_metadata(
                 &mut output[..target_information.len()],
                 index,

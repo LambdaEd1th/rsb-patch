@@ -112,8 +112,9 @@ Use the same mode at both ends. Raw application uses the target table and
 inherits the source profile for ambiguous sizes. Use stored mode for
 byte-exact reconstruction or when a profile change cannot be inferred.
 
-The default `rsb` feature builds libzstd through `rsb-archive`. WebAssembly
-builds need Clang and LLVM ar with wasm32 support.
+The default `rsb` feature uses the pure Rust zlib and Zstandard codecs
+provided by `rsb-archive`. Neither codec needs a C compiler for native or
+`wasm32-unknown-unknown` builds.
 
 Disable default features if only the standalone RSBP/VCDIFF layer is needed:
 

@@ -70,6 +70,15 @@ fn raw_mode_recompresses_and_rewrites_packet_metadata() {
     assert_eq!(infos[0].rsg_offset, archive.header.information_section_size);
     assert_eq!(infos[0].rsg_offset % 0x1000, 0);
     assert_eq!(infos[0].rsg_length % 0x1000, 0);
+    let offset = archive.header.rsg_info_begin_offset as usize;
+    let start = infos[0].rsg_offset as usize;
+    assert_eq!(
+        &reconstructed[offset + 160..offset + 164],
+        &reconstructed[start + 32..start + 36]
+    );
+    let pool = archive.header.autopool_info_begin_offset as usize;
+    let field = |at: usize| u32::from_le_bytes(reconstructed[at..at + 4].try_into().unwrap());
+    assert_eq!(field(pool + 128), field(start + 24) + field(start + 32));
     let files = unpack_rsg(&mut Cursor::new(archive.extract_packet(&infos[0]).unwrap())).unwrap();
     assert_eq!(
         files[0].data,
@@ -77,7 +86,32 @@ fn raw_mode_recompresses_and_rewrites_packet_metadata() {
     );
 }
 
+#[test]
+fn raw_mode_preserves_inner_zlib_files_and_unknown_record_fields() {
+    let mut source = sample_archive();
+    source[0x500 + 136..0x500 + 140].copy_from_slice(&[9, 8, 7, 6]);
+    source[0x300 + 188] = 91;
+    let compressed = rsb_archive::compress_zlib(b"zlib file inside RSG").unwrap();
+    for flags in 0..=3 {
+        let target = edit_with_flags(&source, &compressed, flags);
+        let patch = create_archive_patch(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+        let rebuilt = apply_archive_patch(&source, &patch, ArchiveDecodeOptions::raw()).unwrap();
+        let mut archive = Rsb::open(Cursor::new(&rebuilt)).unwrap();
+        let pool = archive.header.autopool_info_begin_offset as usize;
+        let packet = archive.header.rsg_info_begin_offset as usize;
+        assert_eq!(&rebuilt[pool + 136..pool + 140], &[9, 8, 7, 6]);
+        assert_eq!(rebuilt[packet + 188], 91);
+        let info = &archive.read_rsg_info().unwrap()[0];
+        let files = rsb_archive::unpack_rsg_bytes(&archive.extract_packet(info).unwrap()).unwrap();
+        assert_eq!(files[0].data, compressed);
+    }
+}
+
 fn edit_sample(source: &[u8], contents: &[u8]) -> Vec<u8> {
+    edit_with_flags(source, contents, 3)
+}
+
+fn edit_with_flags(source: &[u8], contents: &[u8], flags: u32) -> Vec<u8> {
     rebuild_rsb(
         source,
         &RsbArchiveEdit {
@@ -86,7 +120,7 @@ fn edit_sample(source: &[u8], contents: &[u8]) -> Vec<u8> {
                 original_paths: vec!["DATA/OLD.RTON".into()],
                 name: "Sample_Common".into(),
                 version: 4,
-                compression_flags: 3,
+                compression_flags: flags,
                 files: vec![sample_file("DATA/OLD.RTON", contents)],
             }],
             ..Default::default()

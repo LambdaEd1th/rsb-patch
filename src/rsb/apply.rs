@@ -73,9 +73,13 @@ pub fn apply_archive_patch(
                 .map_err(|_| invalid("rebuilt RSB offset exceeds u32"))?;
             target_info.rsg_length =
                 u32::try_from(stored.len()).map_err(|_| invalid("rebuilt RSG size exceeds u32"))?;
-            target_archive
-                .subgroups
-                .update(&mut output, index, target_info, &stored)?;
+            let header = rsb_archive::RsgHeader::read_from(&mut stored.as_slice())?;
+            target_archive.header.update_packet_metadata(
+                &mut output[..target_information.len()],
+                index,
+                target_info,
+                &header,
+            )?;
         }
         output.extend_from_slice(&stored);
     }

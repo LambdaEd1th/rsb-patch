@@ -99,10 +99,12 @@ The existing `create_archive_patch` and `apply_archive_patch` free functions
 remain available for source compatibility.
 
 `ArchiveEncodeOptions::raw()` and `ArchiveDecodeOptions::raw()` reproduce
-Twinning's `use_raw_packet` path: RSG resource sections are decompressed before
-differencing, then recompressed with zlib level 9 while subgroup offsets and
-stored section sizes are rewritten. An RSBP file does not record this mode, so
-the same mode must be selected for both creation and application.
+Twinning's `use_raw_packet` workflow. The archive codec interprets the RSG
+compression flags for each partition. A raw file may itself contain a zlib
+stream. Applying a raw patch recompresses the flagged partitions at level 9
+and updates the packet offsets, mirrored sizes and AutoPool allocations.
+Use stored mode for byte-exact reconstruction. Select the same mode at both
+ends because RSBP does not record it.
 
 Disable default features if only the standalone RSBP/VCDIFF layer is needed:
 

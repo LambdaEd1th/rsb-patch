@@ -1,6 +1,5 @@
 mod apply;
 mod create;
-mod metadata;
 mod options;
 mod raw_packet;
 mod view;

@@ -2,9 +2,7 @@ use std::borrow::Cow;
 use std::io::Cursor;
 
 use byteorder::{ByteOrder, LittleEndian};
-use rsb_archive::{
-    RSG_DATA_ALIGNMENT, RsgHeader, compress_rsg_zlib_with_level, decompress_zlib_exact,
-};
+use rsb_archive::{RSG_DATA_ALIGNMENT, RsgHeader, RsgPart, compress_rsg_zlib_with_level};
 
 use crate::Result;
 
@@ -50,22 +48,17 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     align(&mut output)?;
     let general_offset =
         u32::try_from(output.len()).map_err(|_| invalid("general section offset exceeds u32"))?;
-    let general_stored = if header.flags & 0b10 != 0 {
-        compress_rsg_zlib_with_level(general, TWINNING_ZLIB_LEVEL)?
-    } else {
-        general.to_vec()
-    };
+    let general_stored = stored_section(general, header.section(RsgPart::General).compressed)?;
     let general_stored_size = u32::try_from(general_stored.len())
         .map_err(|_| invalid("general stored size exceeds u32"))?;
     output.extend_from_slice(&general_stored);
 
     let texture_offset =
         u32::try_from(output.len()).map_err(|_| invalid("texture section offset exceeds u32"))?;
-    let texture_stored = if header.flags & 0b01 != 0 && !texture.is_empty() {
-        compress_rsg_zlib_with_level(texture, TWINNING_ZLIB_LEVEL)?
-    } else {
-        texture.to_vec()
-    };
+    let texture_stored = stored_section(
+        texture,
+        header.section(RsgPart::Texture).compressed && !texture.is_empty(),
+    )?;
     let texture_stored_size = u32::try_from(texture_stored.len())
         .map_err(|_| invalid("texture stored size exceeds u32"))?;
     output.extend_from_slice(&texture_stored);
@@ -78,6 +71,17 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+fn stored_section(data: &[u8], compressed: bool) -> Result<Cow<'_, [u8]>> {
+    if compressed {
+        Ok(Cow::Owned(compress_rsg_zlib_with_level(
+            data,
+            TWINNING_ZLIB_LEVEL,
+        )?))
+    } else {
+        Ok(Cow::Borrowed(data))
+    }
+}
+
 fn uncompress(packet: &[u8]) -> Result<Vec<u8>> {
     let header = read_header(packet)?;
     let information_size = usize::try_from(header.file_offset)
@@ -87,26 +91,10 @@ fn uncompress(packet: &[u8]) -> Result<Vec<u8>> {
         .ok_or_else(|| invalid("RSG information section is truncated"))?
         .to_vec();
     align(&mut output)?;
-    append_section(
-        &mut output,
-        packet,
-        header.part0_offset,
-        header.part0_zlib,
-        header.part0_size,
-        header.flags & 0b10 != 0,
-        "general",
-    )?;
-    align(&mut output)?;
-    append_section(
-        &mut output,
-        packet,
-        header.part1_offset,
-        header.part1_zlib,
-        header.part1_size,
-        header.flags & 0b01 != 0,
-        "texture",
-    )?;
-    align(&mut output)?;
+    for part in [RsgPart::General, RsgPart::Texture] {
+        output.extend_from_slice(&header.section(part).from_packet(packet)?);
+        align(&mut output)?;
+    }
     Ok(output)
 }
 
@@ -118,42 +106,12 @@ fn read_header(packet: &[u8]) -> Result<RsgHeader> {
             header.version
         )));
     }
+    if (header.file_offset as usize) < RsgHeader::SIZE {
+        return Err(invalid(
+            "RSG information section is shorter than its header",
+        ));
+    }
     Ok(header)
-}
-
-fn append_section(
-    output: &mut Vec<u8>,
-    packet: &[u8],
-    offset: u32,
-    stored_size: u32,
-    original_size: u32,
-    compressed: bool,
-    name: &str,
-) -> Result<()> {
-    let offset = usize::try_from(offset)
-        .map_err(|_| invalid(format!("{name} offset does not fit in memory")))?;
-    let stored_size = usize::try_from(stored_size)
-        .map_err(|_| invalid(format!("{name} stored size does not fit in memory")))?;
-    let original_size = usize::try_from(original_size)
-        .map_err(|_| invalid(format!("{name} original size does not fit in memory")))?;
-    // Empty RSG sections have no zlib stream even when the packet-level flag
-    // marks that section type as compressed. Match rsb-archive's packet reader
-    // and do not ask the decoder to consume an empty input.
-    if original_size == 0 {
-        return Ok(());
-    }
-    let stored = checked_range(packet, offset, stored_size, name)?;
-    if compressed {
-        output.extend_from_slice(&decompress_zlib_exact(stored, original_size)?);
-    } else {
-        if stored_size < original_size {
-            return Err(invalid(format!(
-                "uncompressed {name} section is shorter than its original size"
-            )));
-        }
-        output.extend_from_slice(&stored[..original_size]);
-    }
-    Ok(())
 }
 
 fn checked_range<'a>(data: &'a [u8], offset: usize, size: usize, name: &str) -> Result<&'a [u8]> {

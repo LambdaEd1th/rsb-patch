@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use rsb_archive::{Rsb, RsgInfo};
+use rsb_archive::{Rsb, RsbHeader, RsgInfo};
 
 use crate::{PatchError, Result};
 
-use super::{invalid, metadata::SubgroupTable};
+use super::invalid;
 
 const SUPPORTED_RSB_VERSION: u32 = 4;
 
 pub(super) struct ArchiveView<'a> {
     pub information: &'a [u8],
     pub packets: Vec<RsgInfo>,
-    pub subgroups: SubgroupTable,
+    pub header: RsbHeader,
     pub end: u32,
 }
 
@@ -25,11 +25,8 @@ impl<'a> ArchiveView<'a> {
                 actual: archive.header.version,
             });
         }
-        let information_size = usize::try_from(archive.header.information_section_size)
-            .map_err(|_| invalid("RSB information size does not fit in memory"))?;
-        let information = data
-            .get(..information_size)
-            .ok_or_else(|| invalid(format!("{context} information section is truncated")))?;
+        let information_size = archive.header.metadata_length(data.len() as u64)?;
+        let information = &data[..information_size];
         let packets = archive.read_rsg_info()?;
         let end =
             packets
@@ -41,14 +38,10 @@ impl<'a> ArchiveView<'a> {
                         .map(|packet_end| end.max(packet_end))
                         .ok_or_else(|| invalid("RSG range overflows u32"))
                 })?;
-        let subgroups = SubgroupTable::new(
-            archive.header.rsg_info_begin_offset,
-            archive.header.rsg_info_each_length,
-        )?;
         Ok(Self {
             information,
             packets,
-            subgroups,
+            header: archive.header,
             end,
         })
     }

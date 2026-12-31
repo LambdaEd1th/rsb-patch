@@ -3,8 +3,8 @@
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
 use rsb_archive::{
-    AutoPoolInfo, FileListInfo, RSB_MAGIC, Rsb, RsbArchiveEdit, RsbHeader, RsbWriter, RsgInfo,
-    RsgPacketAddition, RsgPacketEdit, RsgPacketGroup, UnpackedFile, pack_rsg, rebuild_rsb,
+    AutoPoolInfo, FileListInfo, RSB_MAGIC, Rsb, RsbArchiveEdit, RsbHeader, RsbPtxInfo, RsbWriter,
+    RsgInfo, RsgPacketAddition, RsgPacketEdit, RsgPacketGroup, UnpackedFile, pack_rsg, rebuild_rsb,
     unpack_rsg,
 };
 use rsb_patch::{
@@ -229,8 +229,24 @@ fn sample_archive() -> Vec<u8> {
 }
 
 fn china_archive(contents: &[u8], byte: u8, width: u32) -> Vec<u8> {
-    use rsb_archive::{Part1Extra, RsbPtxInfo, RsgProfile, rebuild_rsb_with_profile};
     let height = 16;
+    china_archive_with_texture(
+        contents,
+        vec![byte; (width * height * 4) as usize],
+        RsbPtxInfo {
+            ptx_index: 0,
+            width: width as i32,
+            height: height as i32,
+            pitch: (width * 4) as i32,
+            format: 0,
+            alpha_size: None,
+            alpha_format: None,
+        },
+    )
+}
+
+fn china_archive_with_texture(contents: &[u8], data: Vec<u8>, info: RsbPtxInfo) -> Vec<u8> {
+    use rsb_archive::{Part1Extra, RsgProfile, rebuild_rsb_with_profile};
     rebuild_rsb_with_profile(
         &sample_archive(),
         &RsbArchiveEdit {
@@ -248,12 +264,12 @@ fn china_archive(contents: &[u8], byte: u8, width: u32) -> Vec<u8> {
                 compression_flags: 2,
                 files: vec![UnpackedFile {
                     path: "ATLAS.PTX".into(),
-                    data: vec![byte; (width * height * 4) as usize],
+                    data,
                     is_part1: true,
                     part1_info: Some(Part1Extra {
                         id: 0,
-                        width,
-                        height,
+                        width: info.width as u32,
+                        height: info.height as u32,
                     }),
                 }],
                 group: Some(RsgPacketGroup {
@@ -262,20 +278,68 @@ fn china_archive(contents: &[u8], byte: u8, width: u32) -> Vec<u8> {
                     category: ["0".into(), String::new()],
                 }),
             }],
-            ptx_infos: Some(vec![RsbPtxInfo {
-                ptx_index: 0,
-                width: width as i32,
-                height: height as i32,
-                pitch: (width * 4) as i32,
-                format: 0,
-                alpha_size: None,
-                alpha_format: None,
-            }]),
+            ptx_infos: Some(vec![info]),
             ..Default::default()
         },
         RsgProfile::China,
     )
     .unwrap()
+}
+
+#[test]
+fn patches_preserve_local_etc1_edits_and_their_alpha_planes() {
+    use rsb_archive::{
+        PtxDescriptor, PtxEncoder, PtxFormat, PtxPayload, PtxRsbMetadata, Rgba8Surface,
+    };
+
+    let archive = |bytes| {
+        china_archive_with_texture(
+            b"unchanged",
+            bytes,
+            RsbPtxInfo {
+                ptx_index: 0,
+                width: 8,
+                height: 4,
+                pitch: 4,
+                format: 147,
+                alpha_size: None,
+                alpha_format: None,
+            },
+        )
+    };
+    let pixels = [210, 80, 5, 102].repeat(16);
+    let sprite = Rgba8Surface::new(&pixels, 4, 4, 16).unwrap();
+    for (format, alpha_bytes) in [
+        (PtxFormat::Etc1A8, 32),
+        (PtxFormat::Etc1CompressedAlpha, 16),
+        (PtxFormat::Etc1Palette, 5),
+    ] {
+        // A zero palette header uses the implicit transparent/opaque pair.
+        let original = vec![0; 16 + alpha_bytes];
+        let descriptor =
+            PtxDescriptor::from_rsb_payload(8, 4, PtxRsbMetadata::new(147), &original).unwrap();
+        assert_eq!(descriptor.format, format);
+        let payload = PtxPayload::parse(&original, descriptor).unwrap();
+        let edited = PtxEncoder::replace_etc1_region(&payload, 4, 0, sprite).unwrap();
+        assert_eq!(&edited[..8], &original[..8]);
+        assert_ne!(&edited[8..16], &original[8..16]);
+        assert_ne!(&edited[16..], &original[16..]);
+        let before = archive(original);
+        let after = archive(edited);
+        for (encode, decode) in [
+            (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
+            (
+                ArchiveEncodeOptions::stored(),
+                ArchiveDecodeOptions::stored(),
+            ),
+        ] {
+            let patch = create_archive_patch(&before, &after, encode).unwrap();
+            assert!(patch.packets[0].patch.is_none());
+            assert!(patch.packets[1].patch.is_some());
+            let result = apply_archive_patch(&before, &patch, decode).unwrap();
+            assert_eq!(result, after, "{format:?}");
+        }
+    }
 }
 
 #[test]

@@ -311,10 +311,7 @@ fn raw_patches_verify_unchanged_packets_and_keep_their_original_storage() {
     let actual = patch
         .apply_to_archive(&source, ArchiveDecodeOptions::raw())
         .unwrap();
-    assert_eq!(
-        &actual[PACKET_OFFSET as usize..],
-        &source[PACKET_OFFSET as usize..]
-    );
+    assert_eq!(actual, source);
     patch.packets[0].before_hash[0] ^= 1;
     assert!(
         patch
@@ -347,4 +344,127 @@ fn crossing_profiles_requires_unambiguous_raw_target_metadata() {
             .unwrap(),
         equal
     );
+}
+
+#[test]
+fn raw_target_inherits_china_when_the_last_probe_is_removed() {
+    let source = china_archive(b"before", 7, 16);
+    let target = rebuild_rsb(
+        &source,
+        &RsbArchiveEdit {
+            removed_packets: vec![1],
+            packets: vec![RsgPacketEdit {
+                packet_index: 0,
+                original_paths: vec!["DATA/OLD.RTON".into()],
+                name: "Sample_Common".into(),
+                version: 4,
+                compression_flags: 2,
+                files: vec![sample_file("DATA/OLD.RTON", b"after")],
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut archive = Rsb::open(Cursor::new(&target)).unwrap();
+    let infos = archive.read_rsg_info().unwrap();
+    assert_eq!(
+        rsb_archive::RsgProfile::detect_known(
+            &mut Cursor::new(&target),
+            4,
+            &infos,
+            target.len() as u64
+        )
+        .unwrap(),
+        None
+    );
+    let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    assert_eq!(
+        patch
+            .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+            .unwrap(),
+        target
+    );
+}
+
+#[test]
+fn stored_preserves_foreign_zlib_bytes_while_raw_preserves_contents() {
+    use rsb_archive::{RsgHeader, RsgPart, compress_rsg_zlib_with_level};
+    let source = sample_archive();
+    let bytes = b"an ordinary file written using a different encoder".repeat(32);
+    let canonical = edit_with_flags(&source, &bytes, 3);
+    let mut target = canonical.clone();
+    let mut bundle = Rsb::open(Cursor::new(&target)).unwrap();
+    let info = bundle.read_rsg_info().unwrap().remove(0);
+    let packet = &mut target[info.rsg_offset as usize..][..info.rsg_length as usize];
+    let section = RsgHeader::from_packet(packet)
+        .unwrap()
+        .section(RsgPart::General);
+    let different = compress_rsg_zlib_with_level(&section.from_packet(packet).unwrap(), 1).unwrap();
+    let range = section.stored_range(packet.len()).unwrap();
+    packet[range].copy_from_slice(&different);
+    assert_ne!(canonical, target);
+
+    let stored = RsbPatch::create(&source, &target, ArchiveEncodeOptions::stored()).unwrap();
+    assert_eq!(
+        stored
+            .apply_to_archive(&source, ArchiveDecodeOptions::stored())
+            .unwrap(),
+        target
+    );
+    let raw = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    let actual = raw
+        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .unwrap();
+    let mut bundle = Rsb::open(Cursor::new(&actual)).unwrap();
+    let info = bundle.read_rsg_info().unwrap().remove(0);
+    let files = unpack_rsg(&mut Cursor::new(bundle.extract_packet(&info).unwrap())).unwrap();
+    assert_eq!(files[0].path, "DATA/OLD.RTON");
+    assert_eq!(files[0].data, bytes);
+    assert_eq!(actual, canonical);
+}
+
+#[test]
+fn raw_rebuilds_a_texture_only_packet_with_the_aligned_empty_general_stream() {
+    let before = sample_archive();
+    let after = rebuild_rsb(
+        &before,
+        &RsbArchiveEdit {
+            added_packets: vec![RsgPacketAddition {
+                name: "Texture".into(),
+                version: 4,
+                compression_flags: 3,
+                files: vec![UnpackedFile {
+                    path: "A.PTX".into(),
+                    data: vec![11; 64],
+                    is_part1: true,
+                    part1_info: Some(rsb_archive::Part1Extra {
+                        id: 0,
+                        width: 4,
+                        height: 4,
+                    }),
+                }],
+                group: None,
+            }],
+            ptx_infos: Some(vec![rsb_archive::RsbPtxInfo {
+                width: 4,
+                height: 4,
+                format: 0,
+                pitch: 16,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
+    let applied = patch
+        .apply_to_archive(&before, ArchiveDecodeOptions::raw())
+        .unwrap();
+    assert_eq!(applied, after);
+    let mut bundle = Rsb::open(Cursor::new(&applied)).unwrap();
+    let infos = bundle.read_rsg_info().unwrap();
+    let p = bundle.extract_packet(&infos[1]).unwrap();
+    let h = rsb_archive::RsgHeader::from_packet(&p).unwrap();
+    assert_eq!((h.part0_size, h.part0_zlib), (0, 4096));
+    assert_eq!(h.part1_offset, h.part0_offset + 4096);
 }

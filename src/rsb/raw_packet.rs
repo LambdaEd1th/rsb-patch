@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use byteorder::{ByteOrder, LittleEndian};
 use rsb_archive::{
-    RSG_DATA_ALIGNMENT, RsgCodec, RsgHeader, RsgPart, RsgProfile, compress_rsg_zlib_with_level,
+    RSG_DATA_ALIGNMENT, RsgCodec, RsgHeader, RsgPart, RsgProfile, compress_rsg_zlib,
     compress_rsg_zstd,
 };
 
@@ -17,7 +17,6 @@ const GENERAL_OFFSET: usize = 24;
 const GENERAL_STORED_SIZE: usize = 28;
 const TEXTURE_OFFSET: usize = 40;
 const TEXTURE_STORED_SIZE: usize = 44;
-const TWINNING_ZLIB_LEVEL: u32 = 9;
 
 pub(super) fn delta_input(packet: &[u8], profile: Option<RsgProfile>) -> Result<Cow<'_, [u8]>> {
     match profile {
@@ -50,19 +49,14 @@ pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     align(&mut output)?;
     let general_offset =
         u32::try_from(output.len()).map_err(|_| invalid("general section offset exceeds u32"))?;
-    let general_stored = stored_section(general, header.section(RsgPart::General).codec)?;
+    let general_stored = stored_section(&header, RsgPart::General, general)?;
     let general_stored_size = u32::try_from(general_stored.len())
         .map_err(|_| invalid("general stored size exceeds u32"))?;
     output.extend_from_slice(&general_stored);
 
     let texture_offset =
         u32::try_from(output.len()).map_err(|_| invalid("texture section offset exceeds u32"))?;
-    // Twinning writes an empty zlib stream only for compressed general data.
-    let texture_stored = if texture.is_empty() {
-        Cow::Borrowed(texture)
-    } else {
-        stored_section(texture, header.section(RsgPart::Texture).codec)?
-    };
+    let texture_stored = stored_section(&header, RsgPart::Texture, texture)?;
     let texture_stored_size = u32::try_from(texture_stored.len())
         .map_err(|_| invalid("texture stored size exceeds u32"))?;
     output.extend_from_slice(&texture_stored);
@@ -75,10 +69,14 @@ pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn stored_section(data: &[u8], codec: RsgCodec) -> Result<Cow<'_, [u8]>> {
+fn stored_section<'a>(header: &RsgHeader, part: RsgPart, data: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    let codec = header.section(part).codec;
+    if !part.has_storage(codec, data.len()) {
+        return Ok(Cow::Borrowed(data));
+    }
     Ok(match codec {
         RsgCodec::Raw => Cow::Borrowed(data),
-        RsgCodec::Zlib => Cow::Owned(compress_rsg_zlib_with_level(data, TWINNING_ZLIB_LEVEL)?),
+        RsgCodec::Zlib => Cow::Owned(compress_rsg_zlib(data)?),
         RsgCodec::Zstd => Cow::Owned(compress_rsg_zstd(data)?),
     })
 }

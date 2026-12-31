@@ -48,16 +48,27 @@ impl<'a> ArchiveView<'a> {
 
     /// Stored patches leave packets opaque. Raw patches resolve the profile
     /// once, including packets with no texture marker of their own.
-    pub fn profile(&self, data: &[u8], mode: PacketPatchMode) -> Result<Option<RsgProfile>> {
+    pub fn profile(
+        &self,
+        data: &[u8],
+        mode: PacketPatchMode,
+        inherited: Option<RsgProfile>,
+    ) -> Result<Option<RsgProfile>> {
         if mode == PacketPatchMode::Stored {
             return Ok(None);
         }
-        Ok(Some(RsgProfile::detect(
-            &mut Cursor::new(data),
-            self.header.version,
-            &self.packets,
-            data.len() as u64,
-        )?))
+        // An edited China bundle can lose its last texture and manifest.
+        // An independently verified zlib or Zstandard marker always wins.
+        Ok(Some(
+            RsgProfile::detect_known(
+                &mut Cursor::new(data),
+                self.header.version,
+                &self.packets,
+                data.len() as u64,
+            )?
+            .or(inherited)
+            .unwrap_or_default(),
+        ))
     }
 
     /// A raw RSBP has only the target table and uncompressed sections.

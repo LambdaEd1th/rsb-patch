@@ -109,8 +109,16 @@ raw and use the texture codec selected by the flag, including Zstandard.
 
 RSBP records neither the packet mode nor a separate compression profile.
 Use the same mode at both ends. Raw application uses the target table and
-inherits the source profile for ambiguous sizes. Use stored mode for
-byte-exact reconstruction or when a profile change cannot be inferred.
+inherits the source profile for ambiguous sizes. Creation follows the same
+rule if a China target loses its last texture and manifest. A verified marker
+takes precedence. For a source without enough evidence, use stored mode.
+
+Stored mode preserves the target packet bytes. Raw mode preserves the
+uncompressed contents and shares the archive writer’s level-9 zlib and empty
+section layout. Different encoders can produce different compressed bytes.
+Unchanged packets retain their stored bytes and AutoPool values even after
+relocation. Use stored mode for byte-exact reconstruction or when a profile
+change cannot be inferred.
 
 The default `rsb` feature uses the pure Rust zlib and Zstandard codecs
 provided by `rsb-archive`. Neither codec needs a C compiler for native or

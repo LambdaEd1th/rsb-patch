@@ -28,7 +28,7 @@ pub fn apply_archive_patch(
             target: target_archive.packets.len(),
         });
     }
-    let source_profile = before_archive.profile(before, options.packet_mode)?;
+    let source_profile = before_archive.profile(before, options.packet_mode, None)?;
     let target_profile = target_archive.target_profile(source_profile);
     let before_by_name = index_packets(&before_archive.packets)?;
     let capacity = match options.packet_mode {
@@ -58,7 +58,8 @@ pub fn apply_archive_patch(
                 before_archive.packet_bytes(before, *source_index)
             })?;
         let source = raw_packet::delta_input(source_stored, source_profile)?;
-        let stored = if packet_patch.patch.is_none() && source_profile == target_profile {
+        let reused = packet_patch.patch.is_none() && source_profile == target_profile;
+        let stored = if reused {
             // Hash the requested representation even when no VCDIFF is needed.
             // Preserve the source frame, compression level and padding verbatim.
             verify_hash(
@@ -82,13 +83,22 @@ pub fn apply_archive_patch(
                 .map_err(|_| invalid("rebuilt RSB offset exceeds u32"))?;
             target_info.rsg_length =
                 u32::try_from(stored.len()).map_err(|_| invalid("rebuilt RSG size exceeds u32"))?;
-            let header = rsb_archive::RsgHeader::read_from(&mut stored.as_ref())?;
-            target_archive.header.update_packet_metadata(
-                &mut output[..target_information.len()],
-                index,
-                target_info,
-                &header,
-            )?;
+            let metadata = &mut output[..target_information.len()];
+            if reused {
+                // The target table already describes this exact packet. Preserve
+                // legacy pool allowances even if an earlier packet moved it.
+                target_archive
+                    .header
+                    .update_packet_range(metadata, index, target_info)?;
+            } else {
+                let header = rsb_archive::RsgHeader::read_from(&mut stored.as_ref())?;
+                target_archive.header.update_packet_metadata(
+                    metadata,
+                    index,
+                    target_info,
+                    &header,
+                )?;
+            }
         }
         output.extend_from_slice(&stored);
     }

@@ -10,8 +10,8 @@ pub fn create_archive_patch(
 ) -> Result<RsbPatch> {
     let before_archive = ArchiveView::parse(before, "source")?;
     let after_archive = ArchiveView::parse(after, "target")?;
-    let source_profile = before_archive.profile(before, options.packet_mode)?;
-    let target_profile = after_archive.profile(after, options.packet_mode)?;
+    let source_profile = before_archive.profile(before, options.packet_mode, None)?;
+    let target_profile = after_archive.profile(after, options.packet_mode, source_profile)?;
     let inferred_profile = after_archive.target_profile(source_profile);
     let before_by_name = index_packets(&before_archive.packets)?;
     let (before_hash, information_patch) = delta::create(

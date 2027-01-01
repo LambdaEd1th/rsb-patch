@@ -373,27 +373,35 @@ fn patches_preserve_astc_edge_edits_without_recompressing_neighbor_blocks() {
 #[test]
 fn patches_preserve_row_padding_and_partial_tiles_without_a_gpu() {
     use rsb_archive::{
-        ChannelOrder, PtxDecoder, PtxDescriptor, PtxFormat, PtxPayload, PtxPayloadLayout,
+        ChannelOrder, PtxDecoder, PtxDescriptor, PtxEncoder, PtxFormat, PtxPayload,
+        PtxPayloadLayout, Rgba8Surface,
     };
 
     let (width, height) = (35, 33);
-    for (code, pitch) in [(0, 143), (207, 107), (22, 0)] {
+    let pixel = Rgba8Surface::new(&[0; 4], 1, 1, 4).unwrap();
+    for code in (0..=3).chain(21..=23).chain(200..=210) {
         let format = PtxFormat::from(code);
+        let pitch = format.bytes_per_pixel().map(|n| width * n + 3);
         let descriptor = PtxDescriptor::new(width, height, format)
             .unwrap()
-            .with_row_pitch((pitch > 0).then_some(pitch))
+            .with_row_pitch(pitch)
             .with_channel_order(ChannelOrder::Bgra);
         let len = PtxPayloadLayout::for_encode(descriptor).unwrap().total_len;
         // Leave a recognizable sentinel in the row and tile padding.
         let original = vec![0xa5; len];
-        let mut edited = original.clone();
+        let payload = PtxPayload::parse(&original, descriptor).unwrap();
+        let edited =
+            PtxEncoder::replace_packed_region(&payload, width - 1, height - 1, pixel).unwrap();
+        let bpp = format.bytes_per_pixel().unwrap_or(2) as usize;
         let offset = if format.is_tiled() {
             // The bottom-right texel falls in the fourth 32x32 tile.
-            (3 * 32 * 32 + 2) * 2
+            (3 * 32 * 32 + 2) * bpp
         } else {
-            ((height - 1) * pitch + (width - 1) * format.bytes_per_pixel().unwrap()) as usize
+            ((height - 1) * pitch.unwrap()) as usize + (width - 1) as usize * bpp
         };
-        edited[offset] = 0;
+        let mut expected = original.clone();
+        expected[offset..offset + bpp].fill(0);
+        assert_eq!(edited, expected, "{format:?}");
         let decode = |data: &[u8]| {
             PtxDecoder::decode_payload(&PtxPayload::parse(data, descriptor).unwrap()).unwrap()
         };
@@ -409,7 +417,7 @@ fn patches_preserve_row_padding_and_partial_tiles_without_a_gpu() {
                     ptx_index: 0,
                     width: width as i32,
                     height: height as i32,
-                    pitch: pitch as i32,
+                    pitch: pitch.unwrap_or(0) as i32,
                     format: code,
                     alpha_size: None,
                     alpha_format: None,

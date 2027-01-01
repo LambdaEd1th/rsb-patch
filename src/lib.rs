@@ -7,8 +7,8 @@
 //! both RFC 3284 sectioned windows and the interleaved `S` extension emitted
 //! by open-vcdiff and Twinning.
 //!
-//! With the default `rsb` feature, `create_archive_patch` and
-//! `apply_archive_patch` implement Twinning's complete RSB v4 workflow,
+//! With the default `rsb` feature, `RsbPatch::create` and
+//! `RsbPatch::apply_to_archive` implement Twinning's complete RSB v4 workflow,
 //! including its optional raw-packet differencing mode.
 
 mod delta;
@@ -22,10 +22,7 @@ pub mod vcdiff;
 pub use error::{PatchError, Result};
 pub use hash::{md5_hash, verify_hash};
 #[cfg(feature = "rsb")]
-pub use rsb::{
-    ArchiveDecodeOptions, ArchiveEncodeOptions, PacketPatchMode, apply_archive_patch,
-    create_archive_patch,
-};
+pub use rsb::{ArchiveDecodeOptions, ArchiveEncodeOptions, PacketPatchMode};
 pub use rsbp::{ContainerDecodeOptions, PacketPatch, RsbPatch};
 
 /// Semantic RSBPatch FourCC, matching Twinning's `0x52534250` marker.

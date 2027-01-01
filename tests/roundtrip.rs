@@ -358,3 +358,31 @@ fn adler32(data: &[u8]) -> u32 {
     }
     (second << 16) | first
 }
+
+#[test]
+fn packet_names_round_trip_as_single_bytes_and_reject_unrepresentable_text() {
+    let patch = |name: String| RsbPatch {
+        packets: vec![PacketPatch {
+            name,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let original = patch("é".repeat(128));
+    let bytes = original.to_bytes().unwrap();
+    let start = RSB_PATCH_HEADER_SIZE + 8;
+    assert_eq!(&bytes[start..start + 128], &[0xe9; 128]);
+    assert_eq!(RsbPatch::read(&bytes[..]).unwrap(), original);
+    assert!(matches!(
+        patch("é".repeat(129)).to_bytes(),
+        Err(PatchError::PacketNameTooLong { length: 129 })
+    ));
+    assert!(matches!(
+        patch("中".into()).to_bytes(),
+        Err(PatchError::InvalidPacketNameCharacter('中'))
+    ));
+    assert!(matches!(
+        patch("a\0b".into()).to_bytes(),
+        Err(PatchError::PacketNameContainsNul)
+    ));
+}

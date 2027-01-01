@@ -70,9 +70,9 @@ the size of each VCDIFF payload, and the combined delta allocation using
 `ContainerDecodeOptions`.
 
 With the default `rsb` feature, the crate can also create and apply a complete
-patch directly from RSB v4 bytes:
+patch directly from RSB v4 bytes.
 
-```rust
+```rust,no_run
 use rsb_patch::{
     ArchiveDecodeOptions, ArchiveEncodeOptions, RsbPatch,
 };
@@ -95,15 +95,20 @@ assert_eq!(rebuilt, after);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The existing `create_archive_patch` and `apply_archive_patch` free functions
-remain available for source compatibility.
+RSBP names use the same reversible single-byte encoding as RSB names. The
+field holds up to 128 bytes. Embedded NULs and characters outside the byte
+range are rejected. Use `RsbPatch::create` and `apply_to_archive` for both
+patch modes.
 
 `ArchiveEncodeOptions::raw()` and `ArchiveDecodeOptions::raw()` reproduce
 Twinning's `use_raw_packet` workflow. The archive codec interprets the RSG
 compression flags for each partition. A raw file may itself contain a zlib
 stream. Applying a raw patch verifies unchanged packets and reuses their
 original stored bytes within the same profile. For changed packets it
-rebuilds offsets, mirrored sizes and AutoPool allocations. Standard packets
+rebuilds offsets and mirrored sizes using each `RsgRecord`. The packet row
+selects the payload and `pool_index` selects the AutoPool. Raw application
+can grow a slot while retaining larger target capacities, `slot_count` and
+extra words, including when multiple packets share a pool. Standard packets
 retain level-9 zlib compression. PvZ2 China v4 packets keep ordinary data
 raw and use the texture codec selected by the flag, including Zstandard.
 

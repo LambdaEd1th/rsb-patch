@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use rsb_archive::{Rsb, RsbHeader, RsgInfo, RsgProfile};
+use rsb_archive::{Rsb, RsbHeader, RsgProfile, RsgRecord};
 
 use crate::{PatchError, Result};
 
@@ -11,7 +11,7 @@ const SUPPORTED_RSB_VERSION: u32 = 4;
 
 pub(super) struct ArchiveView<'a> {
     pub information: &'a [u8],
-    pub packets: Vec<RsgInfo>,
+    pub packets: Vec<RsgRecord>,
     pub header: RsbHeader,
     pub end: u32,
 }
@@ -25,7 +25,7 @@ impl<'a> ArchiveView<'a> {
                 actual: archive.header.version,
             });
         }
-        let information_size = archive.header.metadata_length(data.len() as u64)?;
+        let information_size = archive.header.validated_metadata_len(data.len() as u64)?;
         let information = &data[..information_size];
         let packets = archive.read_rsg_info()?;
         let end =
@@ -79,15 +79,7 @@ impl<'a> ArchiveView<'a> {
         })
     }
 
-    pub fn packet_bytes<'b>(&self, archive: &'b [u8], index: usize) -> Result<&'b [u8]> {
-        let info = self
-            .packets
-            .get(index)
-            .ok_or_else(|| invalid("RSG packet index is out of range"))?;
-        self.packet_bytes_by_info(archive, info)
-    }
-
-    pub fn packet_bytes_by_info<'b>(&self, archive: &'b [u8], info: &RsgInfo) -> Result<&'b [u8]> {
+    pub fn packet_bytes<'b>(&self, archive: &'b [u8], info: &RsgRecord) -> Result<&'b [u8]> {
         let start = usize::try_from(info.rsg_offset)
             .map_err(|_| invalid("RSG offset does not fit in memory"))?;
         let length = usize::try_from(info.rsg_length)
@@ -101,10 +93,10 @@ impl<'a> ArchiveView<'a> {
     }
 }
 
-pub(super) fn index_packets(packets: &[RsgInfo]) -> Result<HashMap<&str, usize>> {
+pub(super) fn index_packets(packets: &[RsgRecord]) -> Result<HashMap<&str, &RsgRecord>> {
     let mut result = HashMap::with_capacity(packets.len());
-    for (index, packet) in packets.iter().enumerate() {
-        if result.insert(packet.name.as_str(), index).is_some() {
+    for packet in packets {
+        if result.insert(packet.name.as_str(), packet).is_some() {
             return Err(invalid(format!(
                 "RSB contains duplicate packet name {}",
                 packet.name

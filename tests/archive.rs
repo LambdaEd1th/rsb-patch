@@ -3,13 +3,11 @@
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
 use rsb_archive::{
-    AutoPoolInfo, FileListInfo, RSB_MAGIC, Rsb, RsbArchiveEdit, RsbHeader, RsbPtxInfo, RsbWriter,
-    RsgInfo, RsgPacketAddition, RsgPacketEdit, RsgPacketGroup, UnpackedFile, pack_rsg, rebuild_rsb,
-    unpack_rsg,
+    AutoPoolInfo, RSB_MAGIC, ResourceIndexEntry, Rsb, RsbArchiveEdit, RsbHeader, RsbPtxInfo,
+    RsbWriter, RsgPacketAddition, RsgPacketEdit, RsgPacketGroup, RsgRecord, UnpackedFile, pack_rsg,
+    rebuild_rsb, unpack_rsg,
 };
-use rsb_patch::{
-    ArchiveDecodeOptions, ArchiveEncodeOptions, RsbPatch, apply_archive_patch, create_archive_patch,
-};
+use rsb_patch::{ArchiveDecodeOptions, ArchiveEncodeOptions, RsbPatch};
 
 const PACKET_OFFSET: u32 = 0x1000;
 
@@ -41,18 +39,22 @@ fn stored_mode_supports_removed_and_new_packets() {
                 group: Some(RsgPacketGroup {
                     name: "Replacement_Common".into(),
                     is_composite: false,
-                    category: ["0".into(), String::new()],
+                    resolution_filter: 0,
+                    secondary_filter_raw: [0; 4],
+                    extra_word: 0,
                 }),
             }],
             ..Default::default()
         },
     )
     .unwrap();
-    let patch = create_archive_patch(&before, &after, ArchiveEncodeOptions::stored()).unwrap();
+    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::stored()).unwrap();
     assert_eq!(patch.packets.len(), 1);
     assert_eq!(patch.packets[0].name, "Replacement_Common");
     assert_eq!(
-        apply_archive_patch(&before, &patch, ArchiveDecodeOptions::stored()).unwrap(),
+        patch
+            .apply_to_archive(&before, ArchiveDecodeOptions::stored())
+            .unwrap(),
         after
     );
 }
@@ -61,8 +63,10 @@ fn stored_mode_supports_removed_and_new_packets() {
 fn raw_mode_recompresses_and_rewrites_packet_metadata() {
     let before = sample_archive();
     let after = edit_sample(&before, b"raw packet contents with a different length");
-    let patch = create_archive_patch(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
-    let reconstructed = apply_archive_patch(&before, &patch, ArchiveDecodeOptions::raw()).unwrap();
+    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
+    let reconstructed = patch
+        .apply_to_archive(&before, ArchiveDecodeOptions::raw())
+        .unwrap();
 
     let mut archive = Rsb::open(Cursor::new(&reconstructed)).unwrap();
     let infos = archive.read_rsg_info().unwrap();
@@ -70,13 +74,13 @@ fn raw_mode_recompresses_and_rewrites_packet_metadata() {
     assert_eq!(infos[0].rsg_offset, archive.header.information_section_size);
     assert_eq!(infos[0].rsg_offset % 0x1000, 0);
     assert_eq!(infos[0].rsg_length % 0x1000, 0);
-    let offset = archive.header.rsg_info_begin_offset as usize;
+    let offset = archive.header.packet_table_offset as usize;
     let start = infos[0].rsg_offset as usize;
     assert_eq!(
         &reconstructed[offset + 160..offset + 164],
         &reconstructed[start + 32..start + 36]
     );
-    let pool = archive.header.autopool_info_begin_offset as usize;
+    let pool = archive.header.pool_table_offset as usize;
     let field = |at: usize| u32::from_le_bytes(reconstructed[at..at + 4].try_into().unwrap());
     assert_eq!(field(pool + 128), field(start + 24) + field(start + 32));
     let files = unpack_rsg(&mut Cursor::new(archive.extract_packet(&infos[0]).unwrap())).unwrap();
@@ -94,11 +98,13 @@ fn raw_mode_preserves_inner_zlib_files_and_unknown_record_fields() {
     let compressed = rsb_archive::compress_zlib(b"zlib file inside RSG").unwrap();
     for flags in 0..=3 {
         let target = edit_with_flags(&source, &compressed, flags);
-        let patch = create_archive_patch(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
-        let rebuilt = apply_archive_patch(&source, &patch, ArchiveDecodeOptions::raw()).unwrap();
+        let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+        let rebuilt = patch
+            .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+            .unwrap();
         let mut archive = Rsb::open(Cursor::new(&rebuilt)).unwrap();
-        let pool = archive.header.autopool_info_begin_offset as usize;
-        let packet = archive.header.rsg_info_begin_offset as usize;
+        let pool = archive.header.pool_table_offset as usize;
+        let packet = archive.header.packet_table_offset as usize;
         assert_eq!(&rebuilt[pool + 136..pool + 140], &[9, 8, 7, 6]);
         assert_eq!(rebuilt[packet + 188], 91);
         let info = &archive.read_rsg_info().unwrap()[0];
@@ -133,8 +139,7 @@ fn sample_file(path: &str, data: &[u8]) -> UnpackedFile {
     UnpackedFile {
         path: path.into(),
         data: data.into(),
-        is_part1: false,
-        part1_info: None,
+        texture: None,
     }
 }
 
@@ -148,7 +153,9 @@ fn sample_archive() -> Vec<u8> {
     )
     .unwrap();
     let mut packet = packet.into_inner();
-    let packet_head = packet[16..48].to_vec();
+    let packet_head = rsb_archive::RsgHeader::from_packet(&packet)
+        .unwrap()
+        .descriptor();
     packet.resize(packet.len().next_multiple_of(0x1000), 0);
 
     let mut header = RsbHeader {
@@ -157,66 +164,65 @@ fn sample_archive() -> Vec<u8> {
         information_section_size: PACKET_OFFSET,
         resource_path_section_size: 0,
         resource_path_section_offset: 0x100,
-        rsg_list_length: 0,
-        rsg_list_begin_offset: 0x200,
-        rsg_number: 1,
-        rsg_info_begin_offset: 0x300,
-        rsg_info_each_length: 204,
-        composite_number: 0,
-        composite_info_begin_offset: 0,
-        composite_info_each_length: 1156,
-        composite_list_length: 0,
-        composite_list_begin_offset: 0,
-        autopool_number: 1,
-        autopool_info_begin_offset: 0x500,
-        autopool_info_each_length: 152,
-        ptx_number: 0,
-        ptx_info_begin_offset: 0x600,
-        ptx_info_each_length: 16,
-        part1_begin_offset: 0,
-        part2_begin_offset: 0,
-        part3_begin_offset: 0,
+        packet_name_index_size: 0,
+        packet_name_index_offset: 0x200,
+        packet_count: 1,
+        packet_table_offset: 0x300,
+        packet_record_stride: 204,
+        composite_count: 0,
+        composite_table_offset: 0,
+        composite_record_stride: 1156,
+        composite_name_index_size: 0,
+        composite_name_index_offset: 0,
+        pool_count: 1,
+        pool_table_offset: 0x500,
+        pool_record_stride: 152,
+        texture_count: 0,
+        texture_table_offset: 0x600,
+        texture_record_stride: 16,
+        manifest_groups_offset: 0,
+        manifest_resources_offset: 0,
+        manifest_strings_offset: 0,
         information_without_manifest_section_size: PACKET_OFFSET,
     };
-    let info = RsgInfo {
+    let info = RsgRecord {
         name: "Sample_Common".into(),
         rsg_offset: PACKET_OFFSET,
         rsg_length: packet.len() as u32,
-        pool_index: 0,
-        ptx_number: 0,
-        ptx_before_number: 0,
-        packet_head_info: Some(packet_head),
+        pool_index: rsb_archive::PoolIndex(0),
+        texture_count: 0,
+        first_texture_index: 0,
+        packet_descriptor: Some(packet_head),
     };
 
     let mut output = Cursor::new(vec![0; PACKET_OFFSET as usize]);
     output.seek(SeekFrom::Start(0x100)).unwrap();
     let (offset, size) = RsbWriter::new(&mut output)
-        .write_file_list(&[FileListInfo {
-            name_path: "DATA/OLD.RTON".into(),
-            pool_index: 0,
+        .write_resource_index(&[ResourceIndexEntry {
+            path: "DATA/OLD.RTON".into(),
+            packet_index: rsb_archive::PacketIndex(0),
         }])
         .unwrap();
     header.resource_path_section_offset = offset;
     header.resource_path_section_size = size;
     output.seek(SeekFrom::Start(0x200)).unwrap();
     let (offset, size) = RsbWriter::new(&mut output)
-        .write_file_list(&[FileListInfo {
-            name_path: info.name.clone(),
-            pool_index: 0,
-        }])
+        .write_name_index(&[(info.name.clone(), rsb_archive::PacketIndex(0))])
         .unwrap();
-    header.rsg_list_begin_offset = offset;
-    header.rsg_list_length = size;
+    header.packet_name_index_offset = offset;
+    header.packet_name_index_size = size;
     output.seek(SeekFrom::Start(0x300)).unwrap();
     RsbWriter::new(&mut output)
-        .write_rsg_info(std::slice::from_ref(&info), &[(0, 0)])
+        .write_rsg_info(std::slice::from_ref(&info))
         .unwrap();
     output.seek(SeekFrom::Start(0x500)).unwrap();
     RsbWriter::new(&mut output)
         .write_autopool_info(&[AutoPoolInfo {
             name: "Sample_Common_AutoPool".into(),
-            part0_size: 0x1000,
-            part1_size: 0,
+            general_slot_bytes: 0x1000,
+            texture_slot_bytes: 0,
+            slot_count: 1,
+            extra_words: [0; 3],
         }])
         .unwrap();
     output.seek(SeekFrom::Start(0)).unwrap();
@@ -234,19 +240,19 @@ fn china_archive(contents: &[u8], byte: u8, width: u32) -> Vec<u8> {
         contents,
         vec![byte; (width * height * 4) as usize],
         RsbPtxInfo {
-            ptx_index: 0,
+            global_texture_index: 0,
             width: width as i32,
             height: height as i32,
             pitch: (width * 4) as i32,
             format: 0,
-            alpha_size: None,
-            alpha_format: None,
+            extra_word_10: None,
+            extra_word_14: None,
         },
     )
 }
 
 fn china_archive_with_texture(contents: &[u8], data: Vec<u8>, info: RsbPtxInfo) -> Vec<u8> {
-    use rsb_archive::{Part1Extra, RsgProfile, rebuild_rsb_with_profile};
+    use rsb_archive::{RsgProfile, TextureEntryInfo, rebuild_rsb_with_profile};
     rebuild_rsb_with_profile(
         &sample_archive(),
         &RsbArchiveEdit {
@@ -265,9 +271,8 @@ fn china_archive_with_texture(contents: &[u8], data: Vec<u8>, info: RsbPtxInfo) 
                 files: vec![UnpackedFile {
                     path: "ATLAS.PTX".into(),
                     data,
-                    is_part1: true,
-                    part1_info: Some(Part1Extra {
-                        id: 0,
+                    texture: Some(TextureEntryInfo {
+                        local_texture_index: 0,
                         width: info.width as u32,
                         height: info.height as u32,
                     }),
@@ -275,7 +280,9 @@ fn china_archive_with_texture(contents: &[u8], data: Vec<u8>, info: RsbPtxInfo) 
                 group: Some(RsgPacketGroup {
                     name: "Atlas".into(),
                     is_composite: false,
-                    category: ["0".into(), String::new()],
+                    resolution_filter: 0,
+                    secondary_filter_raw: [0; 4],
+                    extra_word: 0,
                 }),
             }],
             ptx_infos: Some(vec![info]),
@@ -297,13 +304,13 @@ fn patches_preserve_local_etc1_edits_and_their_alpha_planes() {
             b"unchanged",
             bytes,
             RsbPtxInfo {
-                ptx_index: 0,
+                global_texture_index: 0,
                 width: 8,
                 height: 4,
                 pitch: 4,
                 format: 147,
-                alpha_size: None,
-                alpha_format: None,
+                extra_word_10: None,
+                extra_word_14: None,
             },
         )
     };
@@ -342,13 +349,13 @@ fn patches_preserve_astc_edge_edits_without_recompressing_neighbor_blocks() {
             b"unchanged",
             data,
             RsbPtxInfo {
-                ptx_index: 0,
+                global_texture_index: 0,
                 width: 13,
                 height: 9,
                 pitch: 48,
                 format: 161,
-                alpha_size: None,
-                alpha_format: None,
+                extra_word_10: None,
+                extra_word_14: None,
             },
         )
     };
@@ -414,13 +421,13 @@ fn patches_preserve_row_padding_and_partial_tiles_without_a_gpu() {
                 b"unchanged",
                 data,
                 RsbPtxInfo {
-                    ptx_index: 0,
+                    global_texture_index: 0,
                     width: width as i32,
                     height: height as i32,
                     pitch: pitch.unwrap_or(0) as i32,
                     format: code,
-                    alpha_size: None,
-                    alpha_format: None,
+                    extra_word_10: None,
+                    extra_word_14: None,
                 },
             )
         };
@@ -436,10 +443,10 @@ fn assert_texture_patch(before: &[u8], after: &[u8], format: rsb_archive::PtxFor
             ArchiveDecodeOptions::stored(),
         ),
     ] {
-        let patch = create_archive_patch(before, after, encode).unwrap();
+        let patch = RsbPatch::create(before, after, encode).unwrap();
         assert!(patch.packets[0].patch.is_none());
         assert!(patch.packets[1].patch.is_some());
-        let result = apply_archive_patch(before, &patch, decode).unwrap();
+        let result = patch.apply_to_archive(before, decode).unwrap();
         assert_eq!(result, after, "{format:?}");
     }
 }
@@ -602,9 +609,8 @@ fn raw_rebuilds_a_texture_only_packet_with_the_aligned_empty_general_stream() {
                 files: vec![UnpackedFile {
                     path: "A.PTX".into(),
                     data: vec![11; 64],
-                    is_part1: true,
-                    part1_info: Some(rsb_archive::Part1Extra {
-                        id: 0,
+                    texture: Some(rsb_archive::TextureEntryInfo {
+                        local_texture_index: 0,
                         width: 4,
                         height: 4,
                     }),
@@ -631,6 +637,125 @@ fn raw_rebuilds_a_texture_only_packet_with_the_aligned_empty_general_stream() {
     let infos = bundle.read_rsg_info().unwrap();
     let p = bundle.extract_packet(&infos[1]).unwrap();
     let h = rsb_archive::RsgHeader::from_packet(&p).unwrap();
-    assert_eq!((h.part0_size, h.part0_zlib), (0, 4096));
-    assert_eq!(h.part1_offset, h.part0_offset + 4096);
+    assert_eq!((h.general_decoded_size, h.general_stored_size), (0, 4096));
+    assert_eq!(h.texture_offset, h.general_offset + 4096);
+}
+
+#[test]
+fn raw_apply_retains_reserved_pool_capacity_and_slot_metadata() {
+    let source = sample_archive();
+    let mut target = edit_sample(&source, b"updated");
+    let mut cursor = Cursor::new(&mut target);
+    let mut reader = Rsb::open(&mut cursor).unwrap();
+    let start = reader.header.pool_table_offset;
+    let mut pool = reader.read_autopool_info().unwrap().remove(0);
+    pool.general_slot_bytes = 0x30000;
+    pool.texture_slot_bytes = 0x20000;
+    pool.slot_count = 3;
+    pool.extra_words = [0x42, 0x43, 0x44];
+    cursor.set_position(start.into());
+    RsbWriter::new(cursor)
+        .write_autopool_info(std::slice::from_ref(&pool))
+        .unwrap();
+    let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    let rebuilt = patch
+        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .unwrap();
+    let mut archive = Rsb::open(Cursor::new(&rebuilt)).unwrap();
+    let pools = archive.read_autopool_info().unwrap();
+    assert_eq!(pools[0], pool);
+}
+
+#[test]
+fn stored_and_raw_patches_round_trip_single_byte_rsg_names() {
+    let before = sample_archive();
+    let after = rebuild_rsb(
+        &before,
+        &RsbArchiveEdit {
+            packets: vec![RsgPacketEdit {
+                packet_index: 0,
+                original_paths: vec!["DATA/OLD.RTON".into()],
+                name: "CaféField".into(),
+                version: 4,
+                compression_flags: 3,
+                files: vec![sample_file("DATA/OLD.RTON", b"updated")],
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (encode, decode) in [
+        (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
+        (
+            ArchiveEncodeOptions::stored(),
+            ArchiveDecodeOptions::stored(),
+        ),
+    ] {
+        let bytes = RsbPatch::create(&before, &after, encode)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let patch = RsbPatch::read(&bytes[..]).unwrap();
+        assert_eq!(patch.packets[0].name, "CaféField");
+        assert_eq!(patch.apply_to_archive(&before, decode).unwrap(), after);
+    }
+}
+
+#[test]
+fn both_patch_modes_preserve_pvrtc_2bpp_and_bgra_with_separate_alpha() {
+    use rsb_archive::{PtxEncodeOptions, PtxEncoder, PtxFormat, Rgba8Surface};
+    for code in [31, 149] {
+        let format = PtxFormat::from(code);
+        let archive = |pixel: [u8; 4]| {
+            let pixels = pixel.repeat(16 * 8);
+            let data = PtxEncoder::encode_surface(
+                Rgba8Surface::new(&pixels, 16, 8, 64).unwrap(),
+                PtxEncodeOptions::new(format),
+            )
+            .unwrap();
+            china_archive_with_texture(
+                b"unchanged",
+                data,
+                RsbPtxInfo {
+                    width: 16,
+                    height: 8,
+                    format: code,
+                    pitch: format.rsb_pitch(16, 0).unwrap(),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_texture_patch(
+            &archive([1, 23, 45, 67]),
+            &archive([215, 31, 63, 127]),
+            format,
+        );
+    }
+}
+
+#[test]
+fn raw_rebuild_uses_the_shared_pool_instead_of_the_packet_row() {
+    let source = china_archive(b"before", 10, 32);
+    let mut target = china_archive(b"after", 20, 32);
+    let mut reader = Rsb::open(Cursor::new(&target)).unwrap();
+    let pools = reader.read_autopool_info().unwrap();
+    let mut shared = pools[0].clone();
+    shared.texture_slot_bytes = pools[1].texture_slot_bytes;
+    shared.slot_count = 2;
+    let mut header = reader.header;
+    header.pool_count = 1;
+    let second = (header.packet_table_offset + header.packet_record_stride) as usize;
+    target[second + 136..second + 140].fill(0);
+    let mut cursor = Cursor::new(&mut target);
+    RsbWriter::new(&mut cursor).write_header(&header).unwrap();
+    cursor.set_position(header.pool_table_offset.into());
+    RsbWriter::new(cursor)
+        .write_autopool_info(&[shared])
+        .unwrap();
+    let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    assert!(patch.packets.iter().all(|p| p.patch.is_some()));
+    let rebuilt = patch
+        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .unwrap();
+    assert_eq!(rebuilt, target);
 }

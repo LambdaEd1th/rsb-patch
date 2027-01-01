@@ -27,11 +27,11 @@ pub(super) fn delta_input(packet: &[u8], profile: Option<RsgProfile>) -> Result<
 
 pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     let header = read_header(raw, profile)?;
-    let information_size = usize::try_from(header.file_offset)
+    let information_size = usize::try_from(header.information_size)
         .map_err(|_| invalid("RSG information size does not fit in memory"))?;
-    let general_size = usize::try_from(header.part0_size)
+    let general_size = usize::try_from(header.general_decoded_size)
         .map_err(|_| invalid("general section size does not fit in memory"))?;
-    let texture_size = usize::try_from(header.part1_size)
+    let texture_size = usize::try_from(header.texture_decoded_size)
         .map_err(|_| invalid("texture section size does not fit in memory"))?;
     let general_raw_offset = aligned(information_size)?;
     let texture_raw_offset = aligned(
@@ -61,7 +61,7 @@ pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
         .map_err(|_| invalid("texture stored size exceeds u32"))?;
     output.extend_from_slice(&texture_stored);
 
-    LittleEndian::write_u32(&mut output[INFORMATION_OFFSET..], header.file_offset);
+    LittleEndian::write_u32(&mut output[INFORMATION_OFFSET..], header.information_size);
     LittleEndian::write_u32(&mut output[GENERAL_OFFSET..], general_offset);
     LittleEndian::write_u32(&mut output[GENERAL_STORED_SIZE..], general_stored_size);
     LittleEndian::write_u32(&mut output[TEXTURE_OFFSET..], texture_offset);
@@ -83,7 +83,7 @@ fn stored_section<'a>(header: &RsgHeader, part: RsgPart, data: &'a [u8]) -> Resu
 
 fn uncompress(packet: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     let header = read_header(packet, profile)?;
-    let information_size = usize::try_from(header.file_offset)
+    let information_size = usize::try_from(header.information_size)
         .map_err(|_| invalid("RSG information size does not fit in memory"))?;
     let mut output = packet
         .get(..information_size)
@@ -105,7 +105,7 @@ fn read_header(packet: &[u8], profile: RsgProfile) -> Result<RsgHeader> {
             header.version
         )));
     }
-    if (header.file_offset as usize) < RsgHeader::SIZE {
+    if (header.information_size as usize) < RsgHeader::PARSED_PREFIX_SIZE {
         return Err(invalid(
             "RSG information section is shorter than its header",
         ));

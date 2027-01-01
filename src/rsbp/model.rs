@@ -60,32 +60,12 @@ impl RsbPatch {
             options,
         )
     }
-
-    #[cfg(feature = "rsb")]
-    /// Create a complete patch from two RSB v4 archives.
-    pub fn create(
-        before: &[u8],
-        after: &[u8],
-        options: crate::ArchiveEncodeOptions,
-    ) -> Result<Self> {
-        crate::create_archive_patch(before, after, options)
-    }
-
-    #[cfg(feature = "rsb")]
-    /// Apply this patch to an RSB v4 archive.
-    pub fn apply_to_archive(
-        &self,
-        before: &[u8],
-        options: crate::ArchiveDecodeOptions,
-    ) -> Result<Vec<u8>> {
-        crate::apply_archive_patch(before, self, options)
-    }
 }
 
 /// One fixed-size packet descriptor and its optional VCDIFF payload.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PacketPatch {
-    /// Packet name stored in the fixed-width RSBP record.
+    /// Packet name using the same single-byte mapping as RSB packet records.
     pub name: String,
     /// MD5 of the original packet. Newly introduced packets use the MD5 of an
     /// empty source buffer.

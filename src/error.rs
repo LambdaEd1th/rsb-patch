@@ -20,8 +20,8 @@ pub enum PatchError {
     InvalidFlag { field: &'static str, actual: u32 },
     #[error("{field} flag and payload size are inconsistent")]
     InconsistentPatchState { field: &'static str },
-    #[error("packet name is not valid UTF-8")]
-    InvalidPacketName(#[from] std::string::FromUtf8Error),
+    #[error("packet name character {0:?} cannot be represented as one byte")]
+    InvalidPacketNameCharacter(char),
     #[error("packet name contains an embedded NUL byte")]
     PacketNameContainsNul,
     #[error("packet name is too long: {length} bytes, maximum is 128")]

@@ -108,7 +108,11 @@ pub(crate) fn read_with_options<R: Read>(
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(PACKET_NAME_SIZE);
-        let name = String::from_utf8(name_buffer[..name_length].to_vec())?;
+        let name = name_buffer[..name_length]
+            .iter()
+            .copied()
+            .map(char::from)
+            .collect();
 
         let mut packet_before_hash = [0_u8; 16];
         reader.read_exact(&mut packet_before_hash)?;
@@ -165,18 +169,22 @@ pub(crate) fn write<W: Write>(mut writer: W, patch: &RsbPatch) -> Result<()> {
 
     for packet in &patch.packets {
         let packet_patch_size = optional_patch_size("packet patch size", &packet.patch)?;
-        let name = packet.name.as_bytes();
-        if name.contains(&0) {
-            return Err(PatchError::PacketNameContainsNul);
-        }
-        if name.len() > PACKET_NAME_SIZE {
-            return Err(PatchError::PacketNameTooLong { length: name.len() });
+        let mut name = [0; PACKET_NAME_SIZE];
+        for (i, ch) in packet.name.chars().enumerate() {
+            if ch == '\0' {
+                return Err(PatchError::PacketNameContainsNul);
+            }
+            let Some(byte) = name.get_mut(i) else {
+                return Err(PatchError::PacketNameTooLong {
+                    length: packet.name.chars().count(),
+                });
+            };
+            *byte = u8::try_from(ch).map_err(|_| PatchError::InvalidPacketNameCharacter(ch))?;
         }
 
         writer.write_u32::<LittleEndian>(u32::from(packet.patch.is_some()))?;
         writer.write_u32::<LittleEndian>(packet_patch_size)?;
-        writer.write_all(name)?;
-        writer.write_all(&[0_u8; PACKET_NAME_SIZE][name.len()..])?;
+        writer.write_all(&name)?;
         writer.write_all(&packet.before_hash)?;
         if let Some(packet_patch) = &packet.patch {
             writer.write_all(packet_patch)?;

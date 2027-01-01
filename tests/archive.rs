@@ -370,6 +370,56 @@ fn patches_preserve_astc_edge_edits_without_recompressing_neighbor_blocks() {
     assert_texture_patch(&archive(original), &archive(edited), format);
 }
 
+#[test]
+fn patches_preserve_row_padding_and_partial_tiles_without_a_gpu() {
+    use rsb_archive::{
+        ChannelOrder, PtxDecoder, PtxDescriptor, PtxFormat, PtxPayload, PtxPayloadLayout,
+    };
+
+    let (width, height) = (35, 33);
+    for (code, pitch) in [(0, 143), (207, 107), (22, 0)] {
+        let format = PtxFormat::from(code);
+        let descriptor = PtxDescriptor::new(width, height, format)
+            .unwrap()
+            .with_row_pitch((pitch > 0).then_some(pitch))
+            .with_channel_order(ChannelOrder::Bgra);
+        let len = PtxPayloadLayout::for_encode(descriptor).unwrap().total_len;
+        // Leave a recognizable sentinel in the row and tile padding.
+        let original = vec![0xa5; len];
+        let mut edited = original.clone();
+        let offset = if format.is_tiled() {
+            // The bottom-right texel falls in the fourth 32x32 tile.
+            (3 * 32 * 32 + 2) * 2
+        } else {
+            ((height - 1) * pitch + (width - 1) * format.bytes_per_pixel().unwrap()) as usize
+        };
+        edited[offset] = 0;
+        let decode = |data: &[u8]| {
+            PtxDecoder::decode_payload(&PtxPayload::parse(data, descriptor).unwrap()).unwrap()
+        };
+        assert_ne!(
+            decode(&original).get_pixel(width - 1, height - 1),
+            decode(&edited).get_pixel(width - 1, height - 1)
+        );
+        let archive = |data| {
+            china_archive_with_texture(
+                b"unchanged",
+                data,
+                RsbPtxInfo {
+                    ptx_index: 0,
+                    width: width as i32,
+                    height: height as i32,
+                    pitch: pitch as i32,
+                    format: code,
+                    alpha_size: None,
+                    alpha_format: None,
+                },
+            )
+        };
+        assert_texture_patch(&archive(original), &archive(edited), format);
+    }
+}
+
 fn assert_texture_patch(before: &[u8], after: &[u8], format: rsb_archive::PtxFormat) {
     for (encode, decode) in [
         (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),

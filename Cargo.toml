@@ -17,7 +17,7 @@ rsb = ["dep:rsb-archive"]
 [dependencies]
 byteorder = "1.5.1"
 md-5 = "0.11.0"
-rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive.git", rev = "5d661af9e77cd773002dd34ef659a9ba08f0b2c1", optional = true }
+rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive.git", rev = "b3faedf1f03fe9098c94734d61d674b1cd8384e1", optional = true }
 thiserror = "2.0.27"
 
 [package.metadata.docs.rs]

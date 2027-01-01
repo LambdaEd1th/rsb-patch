@@ -83,6 +83,20 @@ fn stored_section<'a>(header: &RsgHeader, part: RsgPart, data: &'a [u8]) -> Resu
     })
 }
 
+pub(super) fn expanded_len(packet: &[u8]) -> Result<usize> {
+    let header = RsgHeader::read_from(&mut &packet[..])?;
+    [
+        header.information_size,
+        header.general_decoded_size,
+        header.texture_decoded_size,
+    ]
+    .into_iter()
+    .try_fold(0usize, |size, part| {
+        size.checked_add(aligned(part as usize)?)
+            .ok_or_else(|| invalid("raw RSG length overflows usize"))
+    })
+}
+
 pub(super) fn expand_packet(packet: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     let header = read_header(packet, profile)?;
     let information_size = usize::try_from(header.information_size)

@@ -11,34 +11,33 @@ use rsb_patch::{PatchApplyOptions, PatchCreateOptions, PatchProfile, RsbPatch};
 
 #[path = "archive/clients.rs"]
 mod clients;
+#[path = "archive/detection.rs"]
+mod detection;
 #[path = "archive/layout.rs"]
 mod layout;
 
 const PACKET_OFFSET: u32 = 0x1000;
 
 #[test]
-fn stored_mode_reconstructs_a_changed_archive_byte_exactly() {
+fn international_reconstructs_a_changed_archive_byte_exactly() {
     let before = sample_archive();
     let after = edit_sample(&before, b"changed packet contents");
     let patch = RsbPatch::create(
         &before,
         &after,
-        PatchCreateOptions::new(PatchProfile::TwinningStored),
+        PatchCreateOptions::new(PatchProfile::International),
     )
     .unwrap();
     let serialized = patch.to_bytes().unwrap();
     let patch = RsbPatch::parse(serialized.as_slice()).unwrap();
     let reconstructed = patch
-        .apply_to_archive(
-            &before,
-            PatchApplyOptions::new(PatchProfile::TwinningStored),
-        )
+        .apply_to_archive(&before, PatchApplyOptions::new(PatchProfile::International))
         .unwrap();
     assert_eq!(reconstructed, after);
 }
 
 #[test]
-fn stored_mode_supports_removed_and_new_packets() {
+fn international_supports_removed_and_new_packets() {
     let before = sample_archive();
     let after = rebuild_rsb(
         &before,
@@ -64,17 +63,18 @@ fn stored_mode_supports_removed_and_new_packets() {
     let patch = RsbPatch::create(
         &before,
         &after,
-        PatchCreateOptions::new(PatchProfile::TwinningStored),
+        PatchCreateOptions::new(PatchProfile::International),
     )
     .unwrap();
     assert_eq!(patch.records.len(), 1);
     assert_eq!(patch.records[0].source_lookup_name, "Replacement_Common");
+    assert!(matches!(
+        patch.apply_to_archive(&before, PatchApplyOptions::default()),
+        Err(rsb_patch::PatchError::AmbiguousProfile)
+    ));
     assert_eq!(
         patch
-            .apply_to_archive(
-                &before,
-                PatchApplyOptions::new(PatchProfile::TwinningStored)
-            )
+            .apply_to_archive(&before, PatchApplyOptions::new(PatchProfile::International))
             .unwrap(),
         after
     );
@@ -482,8 +482,8 @@ fn assert_texture_patch(before: &[u8], after: &[u8], format: rsb_archive::PtxFor
             PatchApplyOptions::new(PatchProfile::TwinningRaw),
         ),
         (
-            PatchCreateOptions::new(PatchProfile::TwinningStored),
-            PatchApplyOptions::new(PatchProfile::TwinningStored),
+            PatchCreateOptions::new(PatchProfile::International),
+            PatchApplyOptions::new(PatchProfile::International),
         ),
     ] {
         let patch = RsbPatch::create(before, after, encode).unwrap();
@@ -506,8 +506,8 @@ fn round_trips_raw_general_and_zstandard_textures_in_both_modes() {
                 PatchApplyOptions::new(PatchProfile::TwinningRaw),
             ),
             (
-                PatchCreateOptions::new(PatchProfile::TwinningStored),
-                PatchApplyOptions::new(PatchProfile::TwinningStored),
+                PatchCreateOptions::new(PatchProfile::International),
+                PatchApplyOptions::new(PatchProfile::International),
             ),
         ] {
             let patch = RsbPatch::create(&before, &after, create).unwrap();
@@ -570,19 +570,16 @@ fn crossing_profiles_requires_unambiguous_raw_target_metadata() {
         PatchCreateOptions::new(PatchProfile::TwinningRaw),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("stored mode"));
+    assert!(error.to_string().contains("International"));
     let stored = RsbPatch::create(
         &before,
         &equal,
-        PatchCreateOptions::new(PatchProfile::TwinningStored),
+        PatchCreateOptions::new(PatchProfile::International),
     )
     .unwrap();
     assert_eq!(
         stored
-            .apply_to_archive(
-                &before,
-                PatchApplyOptions::new(PatchProfile::TwinningStored)
-            )
+            .apply_to_archive(&before, PatchApplyOptions::new(PatchProfile::International))
             .unwrap(),
         equal
     );
@@ -634,7 +631,7 @@ fn raw_target_inherits_china_when_the_last_probe_is_removed() {
 }
 
 #[test]
-fn stored_preserves_foreign_zlib_bytes_while_raw_preserves_contents() {
+fn international_preserves_foreign_zlib_bytes_while_raw_preserves_contents() {
     use rsb_archive::{RsgHeader, RsgPart, compress_rsg_zlib_with_level};
     let source = sample_archive();
     let bytes = b"an ordinary file written using a different encoder".repeat(32);
@@ -654,15 +651,12 @@ fn stored_preserves_foreign_zlib_bytes_while_raw_preserves_contents() {
     let stored = RsbPatch::create(
         &source,
         &target,
-        PatchCreateOptions::new(PatchProfile::TwinningStored),
+        PatchCreateOptions::new(PatchProfile::International),
     )
     .unwrap();
     assert_eq!(
         stored
-            .apply_to_archive(
-                &source,
-                PatchApplyOptions::new(PatchProfile::TwinningStored)
-            )
+            .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::International))
             .unwrap(),
         target
     );
@@ -764,7 +758,7 @@ fn raw_apply_retains_reserved_pool_capacity_and_slot_metadata() {
 }
 
 #[test]
-fn stored_and_raw_patches_round_trip_single_byte_rsg_names() {
+fn international_and_raw_patches_round_trip_single_byte_rsg_names() {
     let before = sample_archive();
     let after = rebuild_rsb(
         &before,
@@ -787,8 +781,8 @@ fn stored_and_raw_patches_round_trip_single_byte_rsg_names() {
             PatchApplyOptions::new(PatchProfile::TwinningRaw),
         ),
         (
-            PatchCreateOptions::new(PatchProfile::TwinningStored),
-            PatchApplyOptions::new(PatchProfile::TwinningStored),
+            PatchCreateOptions::new(PatchProfile::International),
+            PatchApplyOptions::new(PatchProfile::International),
         ),
     ] {
         let bytes = RsbPatch::create(&before, &after, encode)

@@ -12,7 +12,7 @@ impl RsbPatch<'static> {
         let target_view = ArchiveView::parse(target, "target")?;
         let profile = options.profile;
         let order = target_view.write_order(profile)?;
-        target_view.validate_target(target, profile)?;
+        target_view.validate_target(target, profile.uses_client_limits(options.strict))?;
         let basis = profile.packet_delta_basis();
         let source_rsg = source_view.source_profile(source, basis)?;
         let target_rsg = if basis == PacketDeltaBasis::TwinningRaw {
@@ -32,7 +32,7 @@ impl RsbPatch<'static> {
             let target_info = &target_view.packets[row];
             let original = sources.for_target(&target_info.name);
             let name = original.map_or(&target_info.name, |r| &r.name);
-            profile.validate_name(name)?;
+            profile.validate_name(name, options.strict)?;
             let source_stored =
                 original.map_or(Ok(&[][..]), |r| source_view.packet_bytes(source, r))?;
             let target_stored = target_view.packet_bytes(target, target_info)?;
@@ -41,7 +41,7 @@ impl RsbPatch<'static> {
                 && rsb_archive::RsgHeader::read_from(&mut &target_stored[..])?.flags == 2
             {
                 return Err(invalid(
-                    "raw patch cannot distinguish the target's RSG compression profile; use stored mode",
+                    "raw patch cannot distinguish the target's RSG compression profile. Choose International",
                 ));
             }
             let (source_md5, delta) = if source_stored == target_stored && source_rsg == target_rsg

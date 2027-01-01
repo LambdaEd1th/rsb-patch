@@ -7,7 +7,7 @@ fn rows(bytes: &[u8]) -> (RsbHeader, Vec<RsgRecord>) {
     (archive.header, rows)
 }
 
-fn swap_ranges(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn swap_ranges(bytes: &[u8]) -> Vec<u8> {
     let (h, rows) = rows(bytes);
     assert_eq!(rows[0].rsg_length, rows[1].rsg_length);
     let mut target = bytes.to_vec();
@@ -28,11 +28,7 @@ fn equal_size_packets_follow_physical_offsets_and_reject_table_order() {
     let source = china_archive(b"unchanged", 1, 16);
     for bytes in [source.clone(), china_archive(b"changed", 2, 16)] {
         let target = swap_ranges(&bytes);
-        for profile in [
-            PatchProfile::TwinningStored,
-            PatchProfile::International,
-            PatchProfile::China,
-        ] {
+        for profile in [PatchProfile::International, PatchProfile::China] {
             let patch =
                 RsbPatch::create(&source, &target, PatchCreateOptions::new(profile)).unwrap();
             assert_eq!(patch.records[0].source_lookup_name, "Atlas");
@@ -135,6 +131,40 @@ fn client_padding_is_only_written_after_the_last_packet() {
             .unwrap()
             == target
     );
+    let relaxed = PatchCreateOptions {
+        strict: false,
+        ..Default::default()
+    };
+    assert!(RsbPatch::create(&source, &source, PatchCreateOptions::default()).is_err());
+    let unpadded = RsbPatch::create(&source, &source, relaxed).unwrap();
+    assert!(
+        unpadded
+            .apply_to_archive(&source, PatchApplyOptions::new(profile))
+            .is_err()
+    );
+    assert_eq!(
+        unpadded
+            .apply_to_archive(
+                &source,
+                PatchApplyOptions {
+                    strict: false,
+                    ..PatchApplyOptions::new(profile)
+                }
+            )
+            .unwrap(),
+        source
+    );
+    assert!(
+        RsbPatch::create(
+            &source,
+            &source,
+            PatchCreateOptions {
+                profile: PatchProfile::China,
+                ..relaxed
+            }
+        )
+        .is_err()
+    );
     assert_eq!(target.len() % 4096, 2048);
     *target.last_mut().unwrap() = 1;
     assert!(RsbPatch::create(&source, &target, PatchCreateOptions::new(profile)).is_err());
@@ -180,16 +210,20 @@ fn folded_collisions_never_select_an_arbitrary_source() {
     let patch = RsbPatch::create(&src, &target, PatchCreateOptions::default()).unwrap();
     assert_eq!(patch.records[1].source_lookup_name, "atlas");
     assert!(patch.records[1].delta.is_some());
+    assert!(matches!(
+        patch.detect_profile(&src),
+        Err(PatchError::AmbiguousProfile)
+    ));
     assert!(
         patch
-            .apply_to_archive(&src, PatchApplyOptions::default())
+            .apply_to_archive(&src, PatchApplyOptions::new(PatchProfile::International))
             .unwrap()
             == target
     );
 }
 
 #[test]
-fn generic_container_allows_full_width_names_but_game_exports_require_a_terminator() {
+fn only_relaxed_international_allows_full_width_names_in_client_patches() {
     let mut s = sample_archive();
     let (h, _) = rows(&s);
     let pos = h.packet_table_offset as usize;
@@ -208,8 +242,46 @@ fn generic_container_allows_full_width_names_but_game_exports_require_a_terminat
         );
     }
     s[pos..pos + 128].fill(b'A');
-    let p = RsbPatch::create(&s, &s, PatchCreateOptions::default()).unwrap();
+    let p = RsbPatch::create(
+        &s,
+        &s,
+        PatchCreateOptions {
+            strict: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(p.records[0].source_lookup_name.len(), 128);
+    let wire = p.to_bytes().unwrap();
+    let p = RsbPatch::parse(&wire).unwrap();
+    assert_eq!(p.detect_profile(&s).unwrap(), PatchProfile::International);
+    assert!(matches!(
+        p.apply_to_archive(&s, PatchApplyOptions::default()),
+        Err(PatchError::MissingNameTerminator { .. })
+    ));
+    assert_eq!(
+        p.apply_to_archive(
+            &s,
+            PatchApplyOptions {
+                strict: false,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        s
+    );
+    assert!(matches!(
+        RsbPatch::create(
+            &s,
+            &s,
+            PatchCreateOptions {
+                profile: PatchProfile::China,
+                strict: false,
+                ..Default::default()
+            }
+        ),
+        Err(PatchError::MissingNameTerminator { .. })
+    ));
     for profile in [PatchProfile::International, PatchProfile::China] {
         assert!(matches!(
             RsbPatch::create(&s, &s, PatchCreateOptions::new(profile)),

@@ -12,6 +12,11 @@ pub enum PatchError {
     UnsupportedVersion { expected: u32, actual: u32 },
     #[error("ambiguous RSBP header, select the producer's layout explicitly")]
     AmbiguousHeaderLayout,
+    #[cfg(feature = "rsb")]
+    #[error(
+        "source packets cannot distinguish International from Twinning Raw. Select a profile explicitly"
+    )]
+    AmbiguousProfile,
     #[error("the packed RSBP header cannot hold alignment bytes")]
     UnexpectedAlignmentBytes,
     #[error("invalid constant field {field}: expected {expected}, got {actual}")]

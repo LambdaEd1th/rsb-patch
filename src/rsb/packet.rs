@@ -3,7 +3,9 @@ use std::borrow::Cow;
 
 use rsb_archive::RsgProfile;
 
-use crate::{PacketDeltaBasis, PacketPatchRecord, PatchApplyOptions, Result, md5_hash};
+use crate::{
+    PacketDeltaBasis, PacketPatchRecord, PatchApplyOptions, PatchProfile, Result, md5_hash,
+};
 
 use super::{china, raw_packet};
 
@@ -25,9 +27,10 @@ impl PacketPatchRecord<'_> {
         source_profile: RsgProfile,
         target_profile: RsgProfile,
         stored_len: usize,
+        profile: PatchProfile,
         options: PatchApplyOptions,
     ) -> Result<Cow<'b, [u8]>> {
-        let basis = options.profile.packet_delta_basis();
+        let basis = profile.packet_delta_basis();
         if basis == PacketDeltaBasis::ChinaTexture
             && self.delta.is_none()
             && md5_hash(stored) == self.source_md5
@@ -45,8 +48,11 @@ impl PacketPatchRecord<'_> {
             )?;
             return Ok(Cow::Borrowed(stored));
         }
-        let mut decode =
-            options.decode_options(input.len(), self.delta.as_ref().map_or(0, |d| d.len()));
+        let mut decode = options.decode_options(
+            profile,
+            input.len(),
+            self.delta.as_ref().map_or(0, |d| d.len()),
+        );
         if basis == PacketDeltaBasis::Stored {
             decode.max_output_size = decode.max_output_size.min(stored_len);
         }

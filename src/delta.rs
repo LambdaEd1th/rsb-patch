@@ -22,6 +22,14 @@ pub(crate) fn apply(
     options: vcdiff::DecodeOptions,
 ) -> Result<Vec<u8>> {
     verify_hash(context, source, source_md5)?;
+    decode(source, delta, options)
+}
+
+pub(crate) fn decode(
+    source: &[u8],
+    delta: Option<&[u8]>,
+    options: vcdiff::DecodeOptions,
+) -> Result<Vec<u8>> {
     match delta {
         Some(delta) => vcdiff::decode_with_options(source, delta, options),
         None => Ok(source.to_vec()),

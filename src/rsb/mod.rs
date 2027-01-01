@@ -1,6 +1,7 @@
 mod apply;
 mod china;
 mod create;
+mod detect;
 mod options;
 mod packet;
 mod raw_packet;

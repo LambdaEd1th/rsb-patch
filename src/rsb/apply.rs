@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use rsb_archive::{PoolSizing, RsgHeader, RsgRecord};
 
-use crate::{PacketDeltaBasis, PatchApplyOptions, PatchError, Result, RsbPatch};
+use crate::{
+    PacketDeltaBasis, PatchApplyOptions, PatchError, PatchProfile, Result, RsbPatch, delta,
+};
 
 use super::{
     invalid,
@@ -13,17 +15,34 @@ impl RsbPatch<'_> {
     /// Verify and apply this patch. Fixed layouts keep the target metadata
     /// verbatim. Twinning Raw updates row offsets and its shared pool slots.
     pub fn apply_to_archive(&self, source: &[u8], options: PatchApplyOptions) -> Result<Vec<u8>> {
-        let profile = options.profile;
-        if self.header_layout != profile.header_layout() {
+        self.apply_and_report_profile(source, options)
+            .map(|(_, data)| data)
+    }
+
+    /// Apply once and report the actual profile alongside the reconstructed RSB.
+    /// Automatic selection never retries a failed validation with weaker limits.
+    pub fn apply_and_report_profile(
+        &self,
+        source: &[u8],
+        options: PatchApplyOptions,
+    ) -> Result<(PatchProfile, Vec<u8>)> {
+        if let Some(profile) = options.profile
+            && self.header_layout != profile.header_layout()
+        {
             return Err(PatchError::ProfileLayoutMismatch {
                 expected: profile.header_layout(),
                 actual: self.header_layout,
             });
         }
         let declared = options.check_archive_size(self.declared_target_size)?;
-        let source_view = ArchiveView::source(source)?;
+        let source_view = self.verified_source(source)?;
+        let profile = match options.profile {
+            Some(profile) => profile,
+            None => self.detect_from_source(source, &source_view)?,
+        };
         let meta = &source[..source_view.metadata_len];
         let mut decode = options.decode_options(
+            profile,
             meta.len(),
             self.metadata_delta.as_ref().map_or(0, |d| d.len()),
         );
@@ -31,7 +50,7 @@ impl RsbPatch<'_> {
         if self.metadata_delta.is_none() && meta.len() > declared {
             return Err(invalid("source metadata exceeds the declared target size"));
         }
-        let target_metadata = self.apply_metadata_with_options(meta, decode)?;
+        let target_metadata = delta::decode(meta, self.metadata_delta.as_deref(), decode)?;
         let target_view = ArchiveView::parse(&target_metadata, "patched target")?;
         if target_metadata.len() != target_view.metadata_len {
             return Err(invalid(
@@ -45,7 +64,10 @@ impl RsbPatch<'_> {
             });
         }
         let order = target_view.write_order(profile)?;
-        target_view.validate_target_size(self.declared_target_size, profile)?;
+        target_view.validate_target_size(
+            self.declared_target_size,
+            profile.uses_client_limits(options.strict),
+        )?;
         let sources = SourcePackets::new(&source_view.packets, &target_view.packets);
         let basis = profile.packet_delta_basis();
         let source_rsg = source_view.source_profile(source, basis)?;
@@ -53,7 +75,7 @@ impl RsbPatch<'_> {
 
         // Validate names against the physical plan before decoding any packets.
         for (record, &row) in self.records.iter().zip(&order) {
-            profile.validate_name(&record.source_lookup_name)?;
+            profile.validate_name(&record.source_lookup_name, options.strict)?;
             sources.check_record(
                 row,
                 &record.source_lookup_name,
@@ -65,20 +87,13 @@ impl RsbPatch<'_> {
         let mut output = target_metadata;
         for (record, row) in self.records.iter().zip(order) {
             let target = &target_view.packets[row];
-            let original = sources.lookup(&record.source_lookup_name);
-            let stored = original.map_or(Ok(&[][..]), |r| source_view.packet_bytes(source, r))?;
-            if original.is_none() && record.delta.is_none() {
-                return Err(invalid(format!(
-                    "missing source for copied packet {}",
-                    record.source_lookup_name
-                )));
-            }
-
+            let stored = source_view.source_dictionary(source, &sources, record)?;
             let packet = record.reconstruct(
                 stored,
                 source_rsg,
                 target_rsg,
                 target.rsg_length as usize,
+                profile,
                 options,
             )?;
             if basis == PacketDeltaBasis::TwinningRaw {
@@ -136,7 +151,7 @@ impl RsbPatch<'_> {
                 .map_err(|_| invalid("cannot allocate final RSB padding"))?;
             output.resize(declared, 0);
         }
-        Ok(output)
+        Ok((profile, output))
     }
 }
 

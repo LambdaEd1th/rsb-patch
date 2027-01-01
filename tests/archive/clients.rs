@@ -52,8 +52,8 @@ fn both_clients_support_standard_and_interleaved_vcdiff() {
                 &source,
                 &target,
                 PatchCreateOptions {
-                    profile,
                     vcdiff: encoder,
+                    ..PatchCreateOptions::new(profile)
                 },
             )
             .unwrap();
@@ -205,15 +205,18 @@ fn smaller_zlib_frames_keep_the_declared_capacity_and_zero_fill_the_slot() {
 fn client_limits_use_the_actual_dictionary_and_encoded_delta_lengths() {
     let m = 1 << 20;
     for p in [INTL, CHINA] {
-        assert_eq!(p.delta_output_limit(0, 40), 64 * m);
-        assert_eq!(p.delta_output_limit(64 * m, 30), 64 * m);
+        assert_eq!(p.delta_output_limit(true, 0, 40), 64 * m);
+        assert_eq!(p.delta_output_limit(true, 64 * m, 30), 64 * m);
     }
-    assert_eq!(INTL.delta_output_limit(64 * m + 4096, 30), 67_180_102);
-    assert_eq!(CHINA.delta_output_limit(64 * m + 4096, 30), 67_112_960);
-    assert_eq!(INTL.delta_output_limit(65 * m, 31), 68_225_628);
-    assert_eq!(CHINA.delta_output_limit(65 * m, 31), 65 * m);
+    assert_eq!(INTL.delta_output_limit(true, 64 * m + 4096, 30), 67_180_102);
     assert_eq!(
-        PatchProfile::TwinningRaw.delta_output_limit(0, 40),
+        CHINA.delta_output_limit(true, 64 * m + 4096, 30),
+        67_112_960
+    );
+    assert_eq!(INTL.delta_output_limit(true, 65 * m, 31), 68_225_628);
+    assert_eq!(CHINA.delta_output_limit(true, 65 * m, 31), 65 * m);
+    assert_eq!(
+        PatchProfile::TwinningRaw.delta_output_limit(true, 0, 40),
         i32::MAX as usize
     );
 }

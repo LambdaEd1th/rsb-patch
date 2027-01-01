@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use rsb_archive::{Rsb, RsbHeader, RsgProfile, RsgRecord};
 
-use crate::{PatchError, Result};
+use crate::{PacketPatchRecord, PatchError, Result};
 
 use super::{PatchProfile, invalid};
 
@@ -89,9 +89,9 @@ impl ArchiveView {
 
     /// Only final zero padding to the client's boundary can be synthesized.
     /// Arbitrary tail data has no corresponding delta in an RSBP record.
-    pub fn validate_target_size(&self, size: u64, profile: PatchProfile) -> Result<()> {
+    pub fn validate_target_size(&self, size: u64, client_limits: bool) -> Result<()> {
         let aligned = self.packet_data_end.next_multiple_of(CLIENT_END_ALIGNMENT);
-        if size == aligned || (!profile.is_client() && size == self.packet_data_end) {
+        if size == aligned || (!client_limits && size == self.packet_data_end) {
             return Ok(());
         }
         Err(invalid(format!(
@@ -100,8 +100,8 @@ impl ArchiveView {
         )))
     }
 
-    pub fn validate_target(&self, data: &[u8], profile: PatchProfile) -> Result<()> {
-        self.validate_target_size(data.len() as u64, profile)?;
+    pub fn validate_target(&self, data: &[u8], client_limits: bool) -> Result<()> {
+        self.validate_target_size(data.len() as u64, client_limits)?;
         if data[self.packet_data_end as usize..]
             .iter()
             .any(|&b| b != 0)
@@ -139,6 +139,21 @@ impl ArchiveView {
 
     pub fn target_profile(&self, source: RsgProfile) -> RsgProfile {
         RsgProfile::metadata_hint(self.header.version, &self.packets).unwrap_or(source)
+    }
+
+    /// Added packets use the empty dictionary. Copies must reference an existing row.
+    pub fn source_dictionary<'b>(
+        &self,
+        archive: &'b [u8],
+        sources: &SourcePackets<'_>,
+        record: &PacketPatchRecord<'_>,
+    ) -> Result<&'b [u8]> {
+        let name = &record.source_lookup_name;
+        match sources.lookup(name) {
+            Some(row) => self.packet_bytes(archive, row),
+            None if record.delta.is_some() => Ok(&[]),
+            None => Err(invalid(format!("missing source for copied packet {name}"))),
+        }
     }
 
     pub fn packet_bytes<'b>(&self, archive: &'b [u8], info: &RsgRecord) -> Result<&'b [u8]> {
@@ -195,7 +210,7 @@ impl<'a> SourcePackets<'a> {
         }
     }
 
-    pub fn lookup(&self, key: &str) -> Option<&'a RsgRecord> {
+    fn lookup(&self, key: &str) -> Option<&'a RsgRecord> {
         self.by_name.get(key).copied()
     }
 

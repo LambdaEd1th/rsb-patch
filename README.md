@@ -12,8 +12,8 @@ rsb-patch = { git = "https://github.com/LambdaEd1th/rsb-patch.git" }
 
 ## Create and apply
 
-Use the same `PatchProfile` at both ends. Choose `TwinningStored` for
-byte-exact reproduction of a contiguous target.
+Creation defaults to International with strict validation. Application
+defaults to automatic selection.
 
 ```rust,no_run
 # #[cfg(feature = "rsb")] {
@@ -21,11 +21,11 @@ use rsb_patch::{PatchApplyOptions, PatchCreateOptions, PatchProfile, RsbPatch};
 
 let source = std::fs::read("source.rsb")?;
 let target = std::fs::read("target.rsb")?;
-let profile = PatchProfile::TwinningStored;
-let patch = RsbPatch::create(&source, &target, PatchCreateOptions::new(profile))?;
+let patch = RsbPatch::create(&source, &target, PatchCreateOptions::default())?;
 let bytes = patch.to_bytes()?;
 let parsed = RsbPatch::parse(&bytes)?;
-let output = parsed.apply_to_archive(&source, PatchApplyOptions::new(profile))?;
+let (profile, output) = parsed.apply_and_report_profile(&source, PatchApplyOptions::automatic())?;
+assert_eq!(profile, PatchProfile::International);
 assert_eq!(output, target);
 # }
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -33,22 +33,36 @@ assert_eq!(output, target);
 
 | Profile | Header | Packet delta basis and write policy |
 | --- | --- | --- |
-| `TwinningStored` (default) | `Packed48` | Stored RSG bytes in physical target order |
-| `TwinningRaw` | `Packed48` | Expanded, aligned partitions with rebuilt offsets, sizes and pool capacities |
-| `International` | `Packed48` | Stored RSG bytes with PvZ2 international iOS limits |
+| `International` | `Packed48` | Stored RSG bytes in physical target order |
 | `China` | `Aligned56` | PvZ2 China iOS texture expansion with fixed output slots |
+| `TwinningRaw` | `Packed48` | Expanded, aligned partitions with rebuilt offsets, sizes and pool capacities |
 
-The header identifies the layout. A 48-byte header alone cannot distinguish
-the first three profiles. The 56-byte layout preserves both four-byte
-alignment regions. Both layouts store a 64-bit declared target size and
-use 152-byte records followed by any packet delta.
+Use `patch.detect_profile(&source)` to inspect the choice separately.
+After checking the source metadata, a 56-byte header selects China.
+For a 48-byte header the first distinguishing source MD5 selects either
+International or Twinning Raw. Every record is verified during application.
+If all packets are new or both dictionaries are identical, automatic
+selection returns `PatchError::AmbiguousProfile`. Set the known profile
+explicitly with `PatchApplyOptions::new(PatchProfile::International)`.
+An ambiguous header requires a separate explicit layout when parsing.
+
+The `strict` switch on both options types controls only the international
+iOS name, final alignment and delta limits. Setting it to `false` permits
+full 128-byte names, an unpadded packet end and generic delta limits.
+This setting is local and does not change the wire format. Automatic
+selection never relaxes it. Source hashes, structural checks and caller
+budgets always apply. China and Twinning Raw retain their own rules.
+
+The 56-byte layout preserves both four-byte alignment regions. Both layouts
+store a 64-bit declared target size and use 152-byte records followed by
+any packet delta.
 
 Fixed layouts append packets by target offset, even when the packet table
 uses a different order. Creation rejects overlaps, gaps and unrepresentable
-tail data. The iOS profiles require final alignment to 2,048 bytes. Each
+tail data. The iOS limits require final alignment to 2,048 bytes. Each
 record names a source dictionary. Exact matches take priority. A unique
 ASCII case-only rename can reuse the original spelling. Names use a
-reversible single-byte mapping with 128 bytes per field. The iOS profiles
+reversible single-byte mapping with 128 bytes per field. The iOS limits
 reserve one byte for the NUL terminator.
 
 `TwinningRaw` uses the RSG compression profile and can resize packets.
@@ -91,7 +105,7 @@ each encoded delta and their combined length. Set
 `PatchApplyOptions::max_archive_size` separately from
 `vcdiff::DecodeOptions::max_output_size`.
 
-The iOS profiles also limit the cumulative output of each VCDIFF file
+The iOS rules also limit the cumulative output of each VCDIFF file
 across all windows. Dictionaries up to 64 MiB allow 64 MiB of output.
 For larger dictionaries China uses the dictionary length. International
 uses `floor((dictionary_bytes + delta_bytes) * 1.001)`.

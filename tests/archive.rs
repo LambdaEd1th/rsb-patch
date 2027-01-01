@@ -326,19 +326,63 @@ fn patches_preserve_local_etc1_edits_and_their_alpha_planes() {
         assert_ne!(&edited[16..], &original[16..]);
         let before = archive(original);
         let after = archive(edited);
-        for (encode, decode) in [
-            (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
-            (
-                ArchiveEncodeOptions::stored(),
-                ArchiveDecodeOptions::stored(),
-            ),
-        ] {
-            let patch = create_archive_patch(&before, &after, encode).unwrap();
-            assert!(patch.packets[0].patch.is_none());
-            assert!(patch.packets[1].patch.is_some());
-            let result = apply_archive_patch(&before, &patch, decode).unwrap();
-            assert_eq!(result, after, "{format:?}");
-        }
+        assert_texture_patch(&before, &after, format);
+    }
+}
+
+#[test]
+fn patches_preserve_astc_edge_edits_without_recompressing_neighbor_blocks() {
+    use rsb_archive::{
+        AstcQuality, PtxDescriptor, PtxEncoder, PtxFormat, PtxPayload, Rgba8Surface,
+        decode_astc_rgba8,
+    };
+
+    let archive = |data| {
+        china_archive_with_texture(
+            b"unchanged",
+            data,
+            RsbPtxInfo {
+                ptx_index: 0,
+                width: 13,
+                height: 9,
+                pitch: 48,
+                format: 161,
+                alpha_size: None,
+                alpha_format: None,
+            },
+        )
+    };
+    let format = PtxFormat::from(161);
+    let descriptor = PtxDescriptor::new(13, 9, format).unwrap();
+    // Preserve five original blocks, including non-constant endpoint modes.
+    let original = [
+        242, 8, 151, 181, 76, 23, 243, 139, 194, 177, 229, 160, 88, 114, 126, 252,
+    ]
+    .repeat(6);
+    let payload = PtxPayload::parse(&original, descriptor).unwrap();
+    let pixels = [5, 9, 17, 175].repeat(12);
+    let sprite = Rgba8Surface::new(&pixels, 3, 4, 12).unwrap();
+    let edited =
+        PtxEncoder::replace_astc_region(&payload, 10, 5, sprite, AstcQuality::MEDIUM).unwrap();
+    assert_eq!(&original[..80], &edited[..80]);
+    let image = decode_astc_rgba8(&edited, 13, 9, 5, 5).unwrap();
+    assert_eq!(image.get_pixel(12, 8).0, [5, 9, 17, 175]);
+    assert_texture_patch(&archive(original), &archive(edited), format);
+}
+
+fn assert_texture_patch(before: &[u8], after: &[u8], format: rsb_archive::PtxFormat) {
+    for (encode, decode) in [
+        (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
+        (
+            ArchiveEncodeOptions::stored(),
+            ArchiveDecodeOptions::stored(),
+        ),
+    ] {
+        let patch = create_archive_patch(before, after, encode).unwrap();
+        assert!(patch.packets[0].patch.is_none());
+        assert!(patch.packets[1].patch.is_some());
+        let result = apply_archive_patch(before, &patch, decode).unwrap();
+        assert_eq!(result, after, "{format:?}");
     }
 }
 

@@ -1,5 +1,5 @@
 mod io;
 mod model;
 
-pub use io::ContainerDecodeOptions;
-pub use model::{PacketPatch, RsbPatch};
+pub use io::PatchReadLimits;
+pub use model::{PacketPatchRecord, PatchHeaderLayout, RsbPatch};

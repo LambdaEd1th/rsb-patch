@@ -7,7 +7,12 @@ use rsb_archive::{
     RsbWriter, RsgPacketAddition, RsgPacketEdit, RsgPacketGroup, RsgRecord, UnpackedFile, pack_rsg,
     rebuild_rsb, unpack_rsg,
 };
-use rsb_patch::{ArchiveDecodeOptions, ArchiveEncodeOptions, RsbPatch};
+use rsb_patch::{PatchApplyOptions, PatchCreateOptions, PatchProfile, RsbPatch};
+
+#[path = "archive/clients.rs"]
+mod clients;
+#[path = "archive/layout.rs"]
+mod layout;
 
 const PACKET_OFFSET: u32 = 0x1000;
 
@@ -15,11 +20,19 @@ const PACKET_OFFSET: u32 = 0x1000;
 fn stored_mode_reconstructs_a_changed_archive_byte_exactly() {
     let before = sample_archive();
     let after = edit_sample(&before, b"changed packet contents");
-    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::stored()).unwrap();
+    let patch = RsbPatch::create(
+        &before,
+        &after,
+        PatchCreateOptions::new(PatchProfile::TwinningStored),
+    )
+    .unwrap();
     let serialized = patch.to_bytes().unwrap();
-    let patch = RsbPatch::read(serialized.as_slice()).unwrap();
+    let patch = RsbPatch::parse(serialized.as_slice()).unwrap();
     let reconstructed = patch
-        .apply_to_archive(&before, ArchiveDecodeOptions::stored())
+        .apply_to_archive(
+            &before,
+            PatchApplyOptions::new(PatchProfile::TwinningStored),
+        )
         .unwrap();
     assert_eq!(reconstructed, after);
 }
@@ -48,12 +61,20 @@ fn stored_mode_supports_removed_and_new_packets() {
         },
     )
     .unwrap();
-    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::stored()).unwrap();
-    assert_eq!(patch.packets.len(), 1);
-    assert_eq!(patch.packets[0].name, "Replacement_Common");
+    let patch = RsbPatch::create(
+        &before,
+        &after,
+        PatchCreateOptions::new(PatchProfile::TwinningStored),
+    )
+    .unwrap();
+    assert_eq!(patch.records.len(), 1);
+    assert_eq!(patch.records[0].source_lookup_name, "Replacement_Common");
     assert_eq!(
         patch
-            .apply_to_archive(&before, ArchiveDecodeOptions::stored())
+            .apply_to_archive(
+                &before,
+                PatchApplyOptions::new(PatchProfile::TwinningStored)
+            )
             .unwrap(),
         after
     );
@@ -63,9 +84,14 @@ fn stored_mode_supports_removed_and_new_packets() {
 fn raw_mode_recompresses_and_rewrites_packet_metadata() {
     let before = sample_archive();
     let after = edit_sample(&before, b"raw packet contents with a different length");
-    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
+    let patch = RsbPatch::create(
+        &before,
+        &after,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
     let reconstructed = patch
-        .apply_to_archive(&before, ArchiveDecodeOptions::raw())
+        .apply_to_archive(&before, PatchApplyOptions::new(PatchProfile::TwinningRaw))
         .unwrap();
 
     let mut archive = Rsb::open(Cursor::new(&reconstructed)).unwrap();
@@ -98,9 +124,14 @@ fn raw_mode_preserves_inner_zlib_files_and_unknown_record_fields() {
     let compressed = rsb_archive::compress_zlib(b"zlib file inside RSG").unwrap();
     for flags in 0..=3 {
         let target = edit_with_flags(&source, &compressed, flags);
-        let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+        let patch = RsbPatch::create(
+            &source,
+            &target,
+            PatchCreateOptions::new(PatchProfile::TwinningRaw),
+        )
+        .unwrap();
         let rebuilt = patch
-            .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+            .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
             .unwrap();
         let mut archive = Rsb::open(Cursor::new(&rebuilt)).unwrap();
         let pool = archive.header.pool_table_offset as usize;
@@ -252,6 +283,15 @@ fn china_archive(contents: &[u8], byte: u8, width: u32) -> Vec<u8> {
 }
 
 fn china_archive_with_texture(contents: &[u8], data: Vec<u8>, info: RsbPtxInfo) -> Vec<u8> {
+    china_archive_with_codec(contents, data, info, 2)
+}
+
+fn china_archive_with_codec(
+    contents: &[u8],
+    data: Vec<u8>,
+    info: RsbPtxInfo,
+    flags: u32,
+) -> Vec<u8> {
     use rsb_archive::{RsgProfile, TextureEntryInfo, rebuild_rsb_with_profile};
     rebuild_rsb_with_profile(
         &sample_archive(),
@@ -267,7 +307,7 @@ fn china_archive_with_texture(contents: &[u8], data: Vec<u8>, info: RsbPtxInfo) 
             added_packets: vec![RsgPacketAddition {
                 name: "Atlas".into(),
                 version: 4,
-                compression_flags: 2,
+                compression_flags: flags,
                 files: vec![UnpackedFile {
                     path: "ATLAS.PTX".into(),
                     data,
@@ -437,15 +477,18 @@ fn patches_preserve_row_padding_and_partial_tiles_without_a_gpu() {
 
 fn assert_texture_patch(before: &[u8], after: &[u8], format: rsb_archive::PtxFormat) {
     for (encode, decode) in [
-        (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
         (
-            ArchiveEncodeOptions::stored(),
-            ArchiveDecodeOptions::stored(),
+            PatchCreateOptions::new(PatchProfile::TwinningRaw),
+            PatchApplyOptions::new(PatchProfile::TwinningRaw),
+        ),
+        (
+            PatchCreateOptions::new(PatchProfile::TwinningStored),
+            PatchApplyOptions::new(PatchProfile::TwinningStored),
         ),
     ] {
         let patch = RsbPatch::create(before, after, encode).unwrap();
-        assert!(patch.packets[0].patch.is_none());
-        assert!(patch.packets[1].patch.is_some());
+        assert!(patch.records[0].delta.is_none());
+        assert!(patch.records[1].delta.is_some());
         let result = patch.apply_to_archive(before, decode).unwrap();
         assert_eq!(result, after, "{format:?}");
     }
@@ -458,16 +501,19 @@ fn round_trips_raw_general_and_zstandard_textures_in_both_modes() {
     for (byte, width) in [(0x10, 16), (0x11, 16), (0x12, 256)] {
         let after = china_archive(&inner, byte, width);
         for (create, apply) in [
-            (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
             (
-                ArchiveEncodeOptions::stored(),
-                ArchiveDecodeOptions::stored(),
+                PatchCreateOptions::new(PatchProfile::TwinningRaw),
+                PatchApplyOptions::new(PatchProfile::TwinningRaw),
+            ),
+            (
+                PatchCreateOptions::new(PatchProfile::TwinningStored),
+                PatchApplyOptions::new(PatchProfile::TwinningStored),
             ),
         ] {
             let patch = RsbPatch::create(&before, &after, create).unwrap();
-            assert_eq!(patch.packets[1].patch.is_none(), byte == 0x10);
+            assert_eq!(patch.records[1].delta.is_none(), byte == 0x10);
             let bytes = patch.to_bytes().unwrap();
-            let parsed = RsbPatch::read(bytes.as_slice()).unwrap();
+            let parsed = RsbPatch::parse(bytes.as_slice()).unwrap();
             let result = parsed.apply_to_archive(&before, apply).unwrap();
             assert_eq!(result, after);
         }
@@ -479,16 +525,21 @@ fn raw_patches_verify_unchanged_packets_and_keep_their_original_storage() {
     let mut source = sample_archive();
     // A legacy zlib packet can carry application-specific bytes after the stream.
     *source.last_mut().unwrap() = 0x77;
-    let mut patch = RsbPatch::create(&source, &source, ArchiveEncodeOptions::raw()).unwrap();
-    assert!(patch.packets[0].patch.is_none());
+    let mut patch = RsbPatch::create(
+        &source,
+        &source,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
+    assert!(patch.records[0].delta.is_none());
     let actual = patch
-        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
         .unwrap();
     assert_eq!(actual, source);
-    patch.packets[0].before_hash[0] ^= 1;
+    patch.records[0].source_md5[0] ^= 1;
     assert!(
         patch
-            .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+            .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
             .is_err()
     );
 }
@@ -497,10 +548,15 @@ fn raw_patches_verify_unchanged_packets_and_keep_their_original_storage() {
 fn crossing_profiles_requires_unambiguous_raw_target_metadata() {
     let before = sample_archive();
     let after = china_archive(b"ordinary file", 0x10, 256);
-    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
+    let patch = RsbPatch::create(
+        &before,
+        &after,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
     assert_eq!(
         patch
-            .apply_to_archive(&before, ArchiveDecodeOptions::raw())
+            .apply_to_archive(&before, PatchApplyOptions::new(PatchProfile::TwinningRaw))
             .unwrap(),
         after
     );
@@ -508,12 +564,25 @@ fn crossing_profiles_requires_unambiguous_raw_target_metadata() {
     // A single padded 4 KiB frame has no identifying length change in the
     // target table. The raw RSBP wire format carries no profile flag.
     let equal = china_archive(b"ordinary file", 0x10, 16);
-    let error = RsbPatch::create(&before, &equal, ArchiveEncodeOptions::raw()).unwrap_err();
+    let error = RsbPatch::create(
+        &before,
+        &equal,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("stored mode"));
-    let stored = RsbPatch::create(&before, &equal, ArchiveEncodeOptions::stored()).unwrap();
+    let stored = RsbPatch::create(
+        &before,
+        &equal,
+        PatchCreateOptions::new(PatchProfile::TwinningStored),
+    )
+    .unwrap();
     assert_eq!(
         stored
-            .apply_to_archive(&before, ArchiveDecodeOptions::stored())
+            .apply_to_archive(
+                &before,
+                PatchApplyOptions::new(PatchProfile::TwinningStored)
+            )
             .unwrap(),
         equal
     );
@@ -550,10 +619,15 @@ fn raw_target_inherits_china_when_the_last_probe_is_removed() {
         .unwrap(),
         None
     );
-    let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    let patch = RsbPatch::create(
+        &source,
+        &target,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
     assert_eq!(
         patch
-            .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+            .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
             .unwrap(),
         target
     );
@@ -577,16 +651,29 @@ fn stored_preserves_foreign_zlib_bytes_while_raw_preserves_contents() {
     packet[range].copy_from_slice(&different);
     assert_ne!(canonical, target);
 
-    let stored = RsbPatch::create(&source, &target, ArchiveEncodeOptions::stored()).unwrap();
+    let stored = RsbPatch::create(
+        &source,
+        &target,
+        PatchCreateOptions::new(PatchProfile::TwinningStored),
+    )
+    .unwrap();
     assert_eq!(
         stored
-            .apply_to_archive(&source, ArchiveDecodeOptions::stored())
+            .apply_to_archive(
+                &source,
+                PatchApplyOptions::new(PatchProfile::TwinningStored)
+            )
             .unwrap(),
         target
     );
-    let raw = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    let raw = RsbPatch::create(
+        &source,
+        &target,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
     let actual = raw
-        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
         .unwrap();
     let mut bundle = Rsb::open(Cursor::new(&actual)).unwrap();
     let info = bundle.read_rsg_info().unwrap().remove(0);
@@ -628,9 +715,14 @@ fn raw_rebuilds_a_texture_only_packet_with_the_aligned_empty_general_stream() {
         },
     )
     .unwrap();
-    let patch = RsbPatch::create(&before, &after, ArchiveEncodeOptions::raw()).unwrap();
+    let patch = RsbPatch::create(
+        &before,
+        &after,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
     let applied = patch
-        .apply_to_archive(&before, ArchiveDecodeOptions::raw())
+        .apply_to_archive(&before, PatchApplyOptions::new(PatchProfile::TwinningRaw))
         .unwrap();
     assert_eq!(applied, after);
     let mut bundle = Rsb::open(Cursor::new(&applied)).unwrap();
@@ -657,9 +749,14 @@ fn raw_apply_retains_reserved_pool_capacity_and_slot_metadata() {
     RsbWriter::new(cursor)
         .write_autopool_info(std::slice::from_ref(&pool))
         .unwrap();
-    let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
+    let patch = RsbPatch::create(
+        &source,
+        &target,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
     let rebuilt = patch
-        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
         .unwrap();
     let mut archive = Rsb::open(Cursor::new(&rebuilt)).unwrap();
     let pools = archive.read_autopool_info().unwrap();
@@ -685,18 +782,21 @@ fn stored_and_raw_patches_round_trip_single_byte_rsg_names() {
     )
     .unwrap();
     for (encode, decode) in [
-        (ArchiveEncodeOptions::raw(), ArchiveDecodeOptions::raw()),
         (
-            ArchiveEncodeOptions::stored(),
-            ArchiveDecodeOptions::stored(),
+            PatchCreateOptions::new(PatchProfile::TwinningRaw),
+            PatchApplyOptions::new(PatchProfile::TwinningRaw),
+        ),
+        (
+            PatchCreateOptions::new(PatchProfile::TwinningStored),
+            PatchApplyOptions::new(PatchProfile::TwinningStored),
         ),
     ] {
         let bytes = RsbPatch::create(&before, &after, encode)
             .unwrap()
             .to_bytes()
             .unwrap();
-        let patch = RsbPatch::read(&bytes[..]).unwrap();
-        assert_eq!(patch.packets[0].name, "CaféField");
+        let patch = RsbPatch::parse(&bytes[..]).unwrap();
+        assert_eq!(patch.records[0].source_lookup_name, "CaféField");
         assert_eq!(patch.apply_to_archive(&before, decode).unwrap(), after);
     }
 }
@@ -752,10 +852,15 @@ fn raw_rebuild_uses_the_shared_pool_instead_of_the_packet_row() {
     RsbWriter::new(cursor)
         .write_autopool_info(&[shared])
         .unwrap();
-    let patch = RsbPatch::create(&source, &target, ArchiveEncodeOptions::raw()).unwrap();
-    assert!(patch.packets.iter().all(|p| p.patch.is_some()));
+    let patch = RsbPatch::create(
+        &source,
+        &target,
+        PatchCreateOptions::new(PatchProfile::TwinningRaw),
+    )
+    .unwrap();
+    assert!(patch.records.iter().all(|p| p.delta.is_some()));
     let rebuilt = patch
-        .apply_to_archive(&source, ArchiveDecodeOptions::raw())
+        .apply_to_archive(&source, PatchApplyOptions::new(PatchProfile::TwinningRaw))
         .unwrap();
     assert_eq!(rebuilt, target);
 }

@@ -1,141 +1,122 @@
 # rsb-patch
 
-`rsb-patch` is an independent Rust reader, writer, encoder, and decoder
-for PopCap RSBPatch (`RSBP`) files. The semantic FourCC is `RSBP`
-(`0x52534250`, matching Twinning); its little-endian on-disk bytes are `PBSR`.
-It follows the package and packet record
-layout used by Twinning and does not depend on the Toolkit GUI, a CLI, or an
-aggregate SDK.
-
-The bundled VCDIFF implementation supports:
-
-- RFC 3284 sectioned delta windows;
-- open-vcdiff's interleaved `S` extension used by PopCap tooling and Twinning;
-- source-dictionary and previous-target windows;
-- ADD, RUN, and overlapping COPY instructions with the RFC address caches;
-- RFC custom code tables and custom NEAR/SAME cache sizes;
-- optional Adler32 window verification;
-- a configurable decoded-output limit for untrusted files.
-
-New deltas default to the Twinning-compatible interleaved representation. The
-encoder mirrors Twinning's bundled open-vcdiff match finder: aligned 16-byte
-BlockHash entries, a 32-byte COPY threshold, target matching, address caches,
-and compound opcodes.
-
-## Installation
+Read, create and apply PopCap Resource Stream Bundle patches in pure Rust.
+The semantic FourCC is `RSBP`. Its little-endian bytes on disk are `PBSR`.
+The default `rsb` feature supports RSB v4 archives on native and WebAssembly
+targets.
 
 ```toml
 [dependencies]
-rsb-patch = { git = "https://github.com/LambdaEd1th/rsb-patch" }
+rsb-patch = { git = "https://github.com/LambdaEd1th/rsb-patch.git" }
 ```
 
-The Cargo package uses a hyphen, while Rust imports it with an underscore:
+## Create and apply
+
+Use the same `PatchProfile` at both ends. Choose `TwinningStored` for
+byte-exact reproduction of a contiguous target.
+
+```rust,no_run
+# #[cfg(feature = "rsb")] {
+use rsb_patch::{PatchApplyOptions, PatchCreateOptions, PatchProfile, RsbPatch};
+
+let source = std::fs::read("source.rsb")?;
+let target = std::fs::read("target.rsb")?;
+let profile = PatchProfile::TwinningStored;
+let patch = RsbPatch::create(&source, &target, PatchCreateOptions::new(profile))?;
+let bytes = patch.to_bytes()?;
+let parsed = RsbPatch::parse(&bytes)?;
+let output = parsed.apply_to_archive(&source, PatchApplyOptions::new(profile))?;
+assert_eq!(output, target);
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+| Profile | Header | Packet delta basis and write policy |
+| --- | --- | --- |
+| `TwinningStored` (default) | `Packed48` | Stored RSG bytes in physical target order |
+| `TwinningRaw` | `Packed48` | Expanded, aligned partitions with rebuilt offsets, sizes and pool capacities |
+| `International` | `Packed48` | Stored RSG bytes with PvZ2 international iOS limits |
+| `China` | `Aligned56` | PvZ2 China iOS texture expansion with fixed output slots |
+
+The header identifies the layout. A 48-byte header alone cannot distinguish
+the first three profiles. The 56-byte layout preserves both four-byte
+alignment regions. Both layouts store a 64-bit declared target size and
+use 152-byte records followed by any packet delta.
+
+Fixed layouts append packets by target offset, even when the packet table
+uses a different order. Creation rejects overlaps, gaps and unrepresentable
+tail data. The iOS profiles require final alignment to 2,048 bytes. Each
+record names a source dictionary. Exact matches take priority. A unique
+ASCII case-only rename can reuse the original spelling. Names use a
+reversible single-byte mapping with 128 bytes per field. The iOS profiles
+reserve one byte for the NUL terminator.
+
+`TwinningRaw` uses the RSG compression profile and can resize packets.
+Repacking updates the corresponding table rows and grows shared AutoPool
+slots as needed. `China` preserves the information and general sections of
+each transformed packet. For flags 1 and 2 with nonempty texture data it
+expands just the texture and encodes it with zlib level 6 or Zstandard
+level 19, respectively. Source and target flags are independent. Creation
+checks the compressed frame against the target slot before emitting a
+delta. Recompression can change stored bytes while preserving decoded data.
+
+## Inspect a container
+
+`RsbPatch::parse` borrows delta slices. It checks record boundaries and
+the input end for both layouts. Use `parse_with_layout` when detection
+reports `AmbiguousHeaderLayout`. Use `read_from` with an explicit layout
+and limits to read owned payloads from an `io::Read` stream.
+
+```rust
+use rsb_patch::{PatchReadLimits, RsbPatch, md5_hash};
+
+let source = b"source metadata";
+let bytes = RsbPatch {
+    declared_target_size: 4096,
+    source_metadata_md5: md5_hash(source),
+    ..Default::default()
+}.to_bytes()?;
+
+let limits = PatchReadLimits::new(128, 1 << 20, 8 << 20);
+let patch = RsbPatch::parse_with_limits(&bytes, limits)?;
+assert_eq!(patch.header_layout.encoded_len(), 48);
+assert_eq!(patch.apply_metadata(source)?, source);
+# Ok::<(), rsb_patch::PatchError>(())
+```
+
+Application verifies the complete source metadata MD5 and each packet's
+source MD5 using the selected dictionary representation. A new packet
+uses an empty dictionary. `PatchReadLimits` bounds the record count,
+each encoded delta and their combined length. Set
+`PatchApplyOptions::max_archive_size` separately from
+`vcdiff::DecodeOptions::max_output_size`.
+
+The iOS profiles also limit the cumulative output of each VCDIFF file
+across all windows. Dictionaries up to 64 MiB allow 64 MiB of output.
+For larger dictionaries China uses the dictionary length. International
+uses `floor((dictionary_bytes + delta_bytes) * 1.001)`.
+
+## Standalone VCDIFF
+
+Set `default-features = false` to use the container and VCDIFF APIs without
+the archive codecs. The optional `serde` feature enables serialization of
+header layouts and available profiles.
 
 ```rust
 use rsb_patch::vcdiff;
 
-let before = b"old resource data";
-let after = b"new resource data";
-let delta = vcdiff::encode(before, after)?;
-assert_eq!(vcdiff::decode(before, &delta)?, after);
+let source = b"old resource data";
+let target = b"new resource data";
+let delta = vcdiff::encode(source, target)?;
+assert_eq!(vcdiff::decode(source, &delta)?, target);
 # Ok::<(), rsb_patch::PatchError>(())
 ```
 
-## RSBPatch containers
-
-`RsbPatch` represents the `RSBP` package header, its optional information
-section delta, and the ordered packet records. `PacketPatch` provides the
-packet name, original MD5, and optional VCDIFF payload. Both types verify the
-original data's MD5 before applying a delta.
-
-```rust
-use rsb_patch::{RsbPatch, md5_hash};
-
-let before = b"old information";
-let patch = RsbPatch {
-    all_after_size: 4096,
-    before_hash: md5_hash(before),
-    information_patch: None,
-    packets: Vec::new(),
-};
-
-let encoded = patch.to_bytes()?;
-let decoded = RsbPatch::read(encoded.as_slice())?;
-assert_eq!(decoded.apply_information(before)?, before);
-# Ok::<(), rsb_patch::PatchError>(())
-```
-
-For untrusted input, `RsbPatch::read_with_options` can bound the packet count,
-the size of each VCDIFF payload, and the combined delta allocation using
-`ContainerDecodeOptions`.
-
-With the default `rsb` feature, the crate can also create and apply a complete
-patch directly from RSB v4 bytes.
-
-```rust,no_run
-use rsb_patch::{
-    ArchiveDecodeOptions, ArchiveEncodeOptions, RsbPatch,
-};
-
-let before = std::fs::read("before.rsb")?;
-let after = std::fs::read("after.rsb")?;
-let patch = RsbPatch::create(
-    &before,
-    &after,
-    ArchiveEncodeOptions::stored(),
-)?;
-let bytes = patch.to_bytes()?;
-
-let patch = RsbPatch::read(bytes.as_slice())?;
-let rebuilt = patch.apply_to_archive(
-    &before,
-    ArchiveDecodeOptions::stored(),
-)?;
-assert_eq!(rebuilt, after);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-RSBP names use the same reversible single-byte encoding as RSB names. The
-field holds up to 128 bytes. Embedded NULs and characters outside the byte
-range are rejected. Use `RsbPatch::create` and `apply_to_archive` for both
-patch modes.
-
-`ArchiveEncodeOptions::raw()` and `ArchiveDecodeOptions::raw()` reproduce
-Twinning's `use_raw_packet` workflow. The archive codec interprets the RSG
-compression flags for each partition. A raw file may itself contain a zlib
-stream. Applying a raw patch verifies unchanged packets and reuses their
-original stored bytes within the same profile. For changed packets it
-rebuilds offsets and mirrored sizes using each `RsgRecord`. The packet row
-selects the payload and `pool_index` selects the AutoPool. Raw application
-can grow a slot while retaining larger target capacities, `slot_count` and
-extra words, including when multiple packets share a pool. Standard packets
-retain level-9 zlib compression. PvZ2 China v4 packets keep ordinary data
-raw and use the texture codec selected by the flag, including Zstandard.
-
-RSBP records neither the packet mode nor a separate compression profile.
-Use the same mode at both ends. Raw application uses the target table and
-inherits the source profile for ambiguous sizes. Creation follows the same
-rule if a China target loses its last texture and manifest. A verified marker
-takes precedence. For a source without enough evidence, use stored mode.
-
-Stored mode preserves the target packet bytes. Raw mode preserves the
-uncompressed contents and shares the archive writer’s level-9 zlib and empty
-section layout. Different encoders can produce different compressed bytes.
-Unchanged packets retain their stored bytes and AutoPool values even after
-relocation. Use stored mode for byte-exact reconstruction or when a profile
-change cannot be inferred.
-
-The default `rsb` feature uses the pure Rust zlib and Zstandard codecs
-provided by `rsb-archive`. Neither codec needs a C compiler for native or
-`wasm32-unknown-unknown` builds.
-
-Disable default features if only the standalone RSBP/VCDIFF layer is needed:
-
-```toml
-rsb-patch = { git = "https://github.com/LambdaEd1th/rsb-patch", default-features = false }
-```
+The encoder defaults to open-vcdiff's interleaved `S` extension. Select
+`vcdiff::EncodeOptions::standard()` for RFC 3284 sectioned windows.
+The decoder supports source and prior-target windows, overlapping COPY,
+custom code tables, NEAR/SAME address caches and optional Adler32 checks.
 
 ## License
 
-Licensed under the GNU Affero General Public License v3.0 or later
-(`AGPL-3.0-or-later`).
+GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`).

@@ -1,6 +1,7 @@
 pub(super) const BLOCK_SIZE: usize = 16;
 const MAX_MATCHES_TO_CHECK: usize = 64;
 const MAX_HASH_PROBES: usize = 16;
+const HASH_BUCKETS: usize = 1 << 23;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Operation<'a> {
@@ -103,7 +104,9 @@ impl<'a> BlockHash<'a> {
     }
 
     fn empty(data: &'a [u8], starting_offset: usize) -> Self {
-        let table_size = (data.len() / size_of::<i32>() + 1).next_power_of_two();
+        // The rolling hash has only 23 significant bits. Larger tables
+        // leave every slot past that range unused, even for giant RSGs.
+        let table_size = bucket_count(data.len());
         let block_count = data.len() / BLOCK_SIZE;
         Self {
             data,
@@ -226,10 +229,16 @@ impl<'a> BlockHash<'a> {
     }
 }
 
+fn bucket_count(bytes: usize) -> usize {
+    (bytes / size_of::<i32>() + 1)
+        .next_power_of_two()
+        .min(HASH_BUCKETS)
+}
+
 fn rolling_hash(data: &[u8]) -> u32 {
     debug_assert_eq!(data.len(), BLOCK_SIZE);
     const MULTIPLIER: u32 = 257;
-    const MASK: u32 = (1 << 23) - 1;
+    const MASK: u32 = HASH_BUCKETS as u32 - 1;
 
     let mut hash = u32::from(data[0]) * MULTIPLIER + u32::from(data[1]);
     for byte in &data[2..] {
@@ -252,4 +261,16 @@ fn matching_length_to_left(left: &[u8], right: &[u8], limit: usize) -> usize {
         .take(limit)
         .take_while(|(left, right)| left == right)
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_packets_use_only_reachable_hash_buckets() {
+        assert_eq!(bucket_count(64), 32);
+        assert_eq!(bucket_count(344_293_376), 1 << 23);
+        assert_eq!(bucket_count(i32::MAX as usize), 1 << 23);
+    }
 }

@@ -1,15 +1,4 @@
-//! Reader and writer for PopCap RSBPatch (`RSBP`) containers.
-//!
-//! The semantic FourCC is `RSBP`. Because the format writes its numeric magic
-//! as a little-endian `u32`, the first four on-disk bytes are `PBSR`.
-//!
-//! The crate also contains a pure Rust VCDIFF implementation that decodes
-//! both RFC 3284 sectioned windows and the interleaved `S` extension emitted
-//! by open-vcdiff and Twinning.
-//!
-//! With the default `rsb` feature, `RsbPatch::create` and
-//! `RsbPatch::apply_to_archive` implement Twinning's complete RSB v4 workflow,
-//! including its optional raw-packet differencing mode.
+#![doc = include_str!("../README.md")]
 
 mod delta;
 mod error;
@@ -22,20 +11,14 @@ pub mod vcdiff;
 pub use error::{PatchError, Result};
 pub use hash::{md5_hash, verify_hash};
 #[cfg(feature = "rsb")]
-pub use rsb::{ArchiveDecodeOptions, ArchiveEncodeOptions, PacketPatchMode};
-pub use rsbp::{ContainerDecodeOptions, PacketPatch, RsbPatch};
+pub use rsb::{PacketDeltaBasis, PatchApplyOptions, PatchCreateOptions, PatchProfile};
+pub use rsbp::{PacketPatchRecord, PatchHeaderLayout, PatchReadLimits, RsbPatch};
 
-/// Semantic RSBPatch FourCC, matching Twinning's `0x52534250` marker.
+/// Semantic RSBPatch FourCC.
 pub const RSB_PATCH_MAGIC: u32 = u32::from_be_bytes(*b"RSBP");
-
-/// Little-endian on-disk representation of [`RSB_PATCH_MAGIC`].
+/// Little-endian bytes on disk.
 pub const RSB_PATCH_MAGIC_BYTES: [u8; 4] = RSB_PATCH_MAGIC.to_le_bytes();
-
-/// Supported RSBPatch format version.
+/// Format version shared by both layouts.
 pub const RSB_PATCH_VERSION: u32 = 1;
-
-/// Fixed package header size, including magic and version.
-pub const RSB_PATCH_HEADER_SIZE: usize = 0x30;
-
-/// Fixed packet record size before its optional VCDIFF payload.
+/// Fixed record length before an optional VCDIFF payload.
 pub const RSB_PATCH_PACKET_RECORD_SIZE: usize = 0x98;

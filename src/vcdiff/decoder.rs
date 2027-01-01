@@ -188,7 +188,14 @@ fn decode_file(
                 )));
             }
         }
-        output.extend_from_slice(&target_window);
+        if output.is_empty() {
+            output = target_window;
+        } else {
+            output
+                .try_reserve(target_window.len())
+                .map_err(|_| invalid("cannot allocate VCDIFF output"))?;
+            output.extend_from_slice(&target_window);
+        }
     }
 
     Ok(output)
@@ -229,7 +236,8 @@ fn decode_window(
         input.addresses,
         input.interleaved,
     );
-    let mut target = Vec::with_capacity(target_length);
+    // Do not allocate a large declared window until its instructions run.
+    let mut target = Vec::new();
     let mut cache = AddressCache::new(cache_sizes.0, cache_sizes.1);
 
     while target.len() < target_length {
@@ -254,13 +262,22 @@ fn decode_window(
                 return Err(invalid("instruction exceeds target window length"));
             }
 
+            // Read each operand and validate COPY addresses before reserving
+            // the output of a potentially large instruction.
+            let reserve = |buffer: &mut Vec<u8>| {
+                buffer
+                    .try_reserve(size)
+                    .map_err(|_| invalid("cannot allocate VCDIFF window"))
+            };
             match kind {
                 InstructionKind::Add => {
                     let bytes = sections.read_data(size)?;
+                    reserve(&mut target)?;
                     target.extend_from_slice(bytes);
                 }
                 InstructionKind::Run => {
                     let byte = sections.read_data(1)?[0];
+                    reserve(&mut target)?;
                     target.resize(new_length, byte);
                 }
                 InstructionKind::Copy(mode) => {
@@ -273,20 +290,8 @@ fn decode_window(
                     if address >= here {
                         return Err(invalid("COPY address points beyond available data"));
                     }
-                    for offset in 0..size {
-                        let index = address
-                            .checked_add(offset)
-                            .ok_or_else(|| invalid("COPY address overflows usize"))?;
-                        let byte = if index < source.len() {
-                            source[index]
-                        } else {
-                            let target_index = index - source.len();
-                            *target
-                                .get(target_index)
-                                .ok_or_else(|| invalid("COPY reads unavailable target data"))?
-                        };
-                        target.push(byte);
-                    }
+                    reserve(&mut target)?;
+                    copy_match(source, &mut target, address, size);
                 }
             }
         }
@@ -294,6 +299,24 @@ fn decode_window(
 
     sections.finish()?;
     Ok(target)
+}
+
+/// COPY addresses index the dictionary followed by the growing target.
+/// A run can cross that boundary or overlap bytes it just generated.
+fn copy_match(source: &[u8], target: &mut Vec<u8>, address: usize, size: usize) {
+    let dictionary_bytes = source.len().saturating_sub(address).min(size);
+    if dictionary_bytes > 0 {
+        target.extend_from_slice(&source[address..address + dictionary_bytes]);
+    }
+    let mut remaining = size - dictionary_bytes;
+    let start = address.saturating_sub(source.len());
+    while remaining > 0 {
+        // address < here guarantees at least one available byte. Repeating
+        // from the same start doubles the available span on each iteration.
+        let chunk = (target.len() - start).min(remaining);
+        target.extend_from_within(start..start + chunk);
+        remaining -= chunk;
+    }
 }
 
 struct Sections<'a> {

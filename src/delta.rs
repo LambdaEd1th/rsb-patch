@@ -1,29 +1,29 @@
 #[cfg(feature = "rsb")]
-use crate::md5_hash;
+use crate::{PatchCreateOptions, md5_hash};
 use crate::{Result, vcdiff, verify_hash};
 
 #[cfg(feature = "rsb")]
 pub(crate) fn create(
-    before: &[u8],
-    after: &[u8],
-    options: vcdiff::EncodeOptions,
+    source: &[u8],
+    target: &[u8],
+    options: PatchCreateOptions,
 ) -> Result<([u8; 16], Option<Vec<u8>>)> {
-    let patch = (before != after)
-        .then(|| vcdiff::encode_with_options(before, after, options))
+    let delta = (source != target)
+        .then(|| options.encode_delta(source, target))
         .transpose()?;
-    Ok((md5_hash(before), patch))
+    Ok((md5_hash(source), delta))
 }
 
 pub(crate) fn apply(
     context: impl Into<String>,
-    before: &[u8],
-    before_hash: [u8; 16],
-    patch: Option<&[u8]>,
+    source: &[u8],
+    source_md5: [u8; 16],
+    delta: Option<&[u8]>,
     options: vcdiff::DecodeOptions,
 ) -> Result<Vec<u8>> {
-    verify_hash(context, before, before_hash)?;
-    match patch {
-        Some(patch) => vcdiff::decode_with_options(before, patch, options),
-        None => Ok(before.to_vec()),
+    verify_hash(context, source, source_md5)?;
+    match delta {
+        Some(delta) => vcdiff::decode_with_options(source, delta, options),
+        None => Ok(source.to_vec()),
     }
 }

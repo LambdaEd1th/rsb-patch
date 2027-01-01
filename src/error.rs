@@ -10,6 +10,10 @@ pub enum PatchError {
     InvalidMagic { actual: [u8; 4] },
     #[error("unsupported RSBPatch version: expected {expected}, got {actual}")]
     UnsupportedVersion { expected: u32, actual: u32 },
+    #[error("ambiguous RSBP header, select the producer's layout explicitly")]
+    AmbiguousHeaderLayout,
+    #[error("the packed RSBP header cannot hold alignment bytes")]
+    UnexpectedAlignmentBytes,
     #[error("invalid constant field {field}: expected {expected}, got {actual}")]
     InvalidConstant {
         field: &'static str,
@@ -19,7 +23,7 @@ pub enum PatchError {
     #[error("invalid boolean flag {field}: expected 0 or 1, got {actual}")]
     InvalidFlag { field: &'static str, actual: u32 },
     #[error("{field} flag and payload size are inconsistent")]
-    InconsistentPatchState { field: &'static str },
+    InconsistentDeltaState { field: &'static str },
     #[error("packet name character {0:?} cannot be represented as one byte")]
     InvalidPacketNameCharacter(char),
     #[error("packet name contains an embedded NUL byte")]
@@ -55,14 +59,37 @@ pub enum PatchError {
     #[error("{context} RSB version must be 4 for RSBPatch, found {actual}")]
     UnsupportedRsbVersion { context: &'static str, actual: u32 },
     #[cfg(feature = "rsb")]
+    #[error("packet name {name:?} needs a NUL terminator for iOS (127 bytes maximum)")]
+    MissingNameTerminator { name: String },
+    #[cfg(feature = "rsb")]
+    #[error("RSBP layout {actual:?} does not match the selected profile (expected {expected:?})")]
+    ProfileLayoutMismatch {
+        expected: crate::PatchHeaderLayout,
+        actual: crate::PatchHeaderLayout,
+    },
+    #[cfg(feature = "rsb")]
+    #[error("target RSB exceeds the configured archive limit: {actual} > {limit}")]
+    ArchiveLimitExceeded { actual: u64, limit: usize },
+    #[cfg(feature = "rsb")]
+    #[error(
+        "texture in packet {name} needs {required} compressed bytes, but its slot holds {capacity}"
+    )]
+    TextureSlotTooSmall {
+        name: String,
+        required: usize,
+        capacity: usize,
+    },
+    #[cfg(feature = "rsb")]
     #[error("RSBPatch packet count mismatch: patch has {patch}, target metadata has {target}")]
     PacketCountMismatch { patch: usize, target: usize },
     #[cfg(feature = "rsb")]
-    #[error("RSBPatch packet #{index} is named {patch}, target metadata expects {target}")]
+    #[error(
+        "source lookup {source_lookup_name:?} does not match target row {target_row} ({target_name:?})"
+    )]
     PacketNameMismatch {
-        index: usize,
-        patch: String,
-        target: String,
+        target_row: usize,
+        source_lookup_name: String,
+        target_name: String,
     },
     #[cfg(feature = "rsb")]
     #[error("invalid RSBPatch archive operation: {0}")]

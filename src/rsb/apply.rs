@@ -1,127 +1,150 @@
 use std::borrow::Cow;
 
-use crate::{PatchError, Result, RsbPatch, delta, verify_hash};
+use rsb_archive::{PoolSizing, RsgHeader, RsgRecord};
+
+use crate::{PacketDeltaBasis, PatchApplyOptions, PatchError, Result, RsbPatch};
 
 use super::{
-    ArchiveDecodeOptions, PacketPatchMode, invalid, raw_packet, view::ArchiveView,
-    view::index_packets,
+    invalid,
+    view::{ArchiveView, SourcePackets},
 };
 
-impl RsbPatch {
-    /// Apply an RSBP patch to an RSB v4 archive and reconstruct the target archive.
-    pub fn apply_to_archive(
-        &self,
-        before: &[u8],
-        options: ArchiveDecodeOptions,
-    ) -> Result<Vec<u8>> {
-        let before_archive = ArchiveView::parse(before, "source")?;
-        let target_information = delta::apply(
-            "RSB information section",
-            before_archive.information,
-            self.before_hash,
-            self.information_patch.as_deref(),
-            options.vcdiff,
-        )?;
-        let mut target_archive = ArchiveView::parse(&target_information, "patched target")?;
-        if self.packets.len() != target_archive.packets.len() {
-            return Err(PatchError::PacketCountMismatch {
-                patch: self.packets.len(),
-                target: target_archive.packets.len(),
+impl RsbPatch<'_> {
+    /// Verify and apply this patch. Fixed layouts keep the target metadata
+    /// verbatim. Twinning Raw updates row offsets and its shared pool slots.
+    pub fn apply_to_archive(&self, source: &[u8], options: PatchApplyOptions) -> Result<Vec<u8>> {
+        let profile = options.profile;
+        if self.header_layout != profile.header_layout() {
+            return Err(PatchError::ProfileLayoutMismatch {
+                expected: profile.header_layout(),
+                actual: self.header_layout,
             });
         }
-        let source_profile = before_archive.profile(before, options.packet_mode, None)?;
-        let target_profile = target_archive.target_profile(source_profile);
-        let before_by_name = index_packets(&before_archive.packets)?;
-        let capacity = match options.packet_mode {
-            PacketPatchMode::Stored => usize::try_from(self.all_after_size)
-                .map_err(|_| invalid("target RSB size does not fit in memory"))?,
-            PacketPatchMode::Raw => target_information.len(),
-        };
-        let mut output = Vec::with_capacity(capacity);
-        output.extend_from_slice(&target_information);
+        let declared = options.check_archive_size(self.declared_target_size)?;
+        let source_view = ArchiveView::source(source)?;
+        let meta = &source[..source_view.metadata_len];
+        let mut decode = options.decode_options(
+            meta.len(),
+            self.metadata_delta.as_ref().map_or(0, |d| d.len()),
+        );
+        decode.max_output_size = decode.max_output_size.min(declared);
+        if self.metadata_delta.is_none() && meta.len() > declared {
+            return Err(invalid("source metadata exceeds the declared target size"));
+        }
+        let target_metadata = self.apply_metadata_with_options(meta, decode)?;
+        let target_view = ArchiveView::parse(&target_metadata, "patched target")?;
+        if target_metadata.len() != target_view.metadata_len {
+            return Err(invalid(
+                "metadata delta includes data outside the RSB information section",
+            ));
+        }
+        if self.records.len() != target_view.packets.len() {
+            return Err(PatchError::PacketCountMismatch {
+                patch: self.records.len(),
+                target: target_view.packets.len(),
+            });
+        }
+        let order = target_view.write_order(profile)?;
+        target_view.validate_target_size(self.declared_target_size, profile)?;
+        let sources = SourcePackets::new(&source_view.packets, &target_view.packets);
+        let basis = profile.packet_delta_basis();
+        let source_rsg = source_view.source_profile(source, basis)?;
+        let target_rsg = target_view.target_profile(source_rsg);
 
-        for (index, (packet_patch, target_info)) in self
-            .packets
-            .iter()
-            .zip(target_archive.packets.iter_mut())
-            .enumerate()
-        {
-            if !packet_patch.name.eq_ignore_ascii_case(&target_info.name) {
-                return Err(PatchError::PacketNameMismatch {
-                    index,
-                    patch: packet_patch.name.clone(),
-                    target: target_info.name.clone(),
-                });
-            }
-            let source_stored = before_by_name
-                .get(packet_patch.name.as_str())
-                .map_or(Ok(&[][..]), |record| {
-                    before_archive.packet_bytes(before, record)
-                })?;
-            let source = raw_packet::delta_input(source_stored, source_profile)?;
-            let reused = packet_patch.patch.is_none() && source_profile == target_profile;
-            let stored = if reused {
-                // Hash the requested representation even when no VCDIFF is needed.
-                // Preserve the source frame, compression level and padding verbatim.
-                verify_hash(
-                    format!("packet {}", packet_patch.name),
-                    &source,
-                    packet_patch.before_hash,
-                )?;
-                Cow::Borrowed(source_stored)
-            } else {
-                let reconstructed = packet_patch.apply_with_options(&source, options.vcdiff)?;
-                Cow::Owned(match target_profile {
-                    Some(profile) => raw_packet::compress(&reconstructed, profile)?,
-                    None => reconstructed,
-                })
-            };
-
-            if options.packet_mode == PacketPatchMode::Stored {
-                validate_stored_size(&packet_patch.name, stored.len(), target_info.rsg_length)?;
-            } else {
-                target_info.rsg_offset = u32::try_from(output.len())
-                    .map_err(|_| invalid("rebuilt RSB offset exceeds u32"))?;
-                target_info.rsg_length = u32::try_from(stored.len())
-                    .map_err(|_| invalid("rebuilt RSG size exceeds u32"))?;
-                let metadata = &mut output[..target_information.len()];
-                if reused {
-                    // The target table already describes this exact packet. Preserve
-                    // reserved pool capacity even if an earlier packet moved it.
-                    target_archive
-                        .header
-                        .update_packet_range(metadata, index, target_info)?;
-                } else {
-                    let header = rsb_archive::RsgHeader::read_from(&mut stored.as_ref())?;
-                    target_archive.header.update_packet_metadata(
-                        metadata,
-                        index,
-                        target_info,
-                        &header,
-                        // The target can reserve a larger slot for a sibling packet.
-                        rsb_archive::PoolSizing::GrowOnly,
-                    )?;
-                }
-            }
-            output.extend_from_slice(&stored);
+        // Validate names against the physical plan before decoding any packets.
+        for (record, &row) in self.records.iter().zip(&order) {
+            profile.validate_name(&record.source_lookup_name)?;
+            sources.check_record(
+                row,
+                &record.source_lookup_name,
+                &target_view.packets[row].name,
+            )?;
         }
 
-        if options.packet_mode == PacketPatchMode::Stored && output.len() != capacity {
-            return Err(invalid(format!(
-                "reconstructed RSB has {} bytes, patch declares {capacity}",
-                output.len()
-            )));
+        // Never reserve a declared archive size before verifying its contents.
+        let mut output = target_metadata;
+        for (record, row) in self.records.iter().zip(order) {
+            let target = &target_view.packets[row];
+            let original = sources.lookup(&record.source_lookup_name);
+            let stored = original.map_or(Ok(&[][..]), |r| source_view.packet_bytes(source, r))?;
+            if original.is_none() && record.delta.is_none() {
+                return Err(invalid(format!(
+                    "missing source for copied packet {}",
+                    record.source_lookup_name
+                )));
+            }
+
+            let packet = record.reconstruct(
+                stored,
+                source_rsg,
+                target_rsg,
+                target.rsg_length as usize,
+                options,
+            )?;
+            if basis == PacketDeltaBasis::TwinningRaw {
+                let mut relocated = target.clone();
+                relocated.rsg_offset = u32::try_from(output.len())
+                    .map_err(|_| invalid("rebuilt RSB offset exceeds u32"))?;
+                relocated.rsg_length = u32::try_from(packet.len())
+                    .map_err(|_| invalid("rebuilt RSG size exceeds u32"))?;
+                let metadata = &mut output[..target_view.metadata_len];
+                if matches!(packet, Cow::Borrowed(_)) {
+                    target_view
+                        .header
+                        .update_packet_range(metadata, row, &relocated)?;
+                } else {
+                    let header = RsgHeader::read_from(&mut packet.as_ref())?;
+                    target_view.header.update_packet_metadata(
+                        metadata,
+                        row,
+                        &relocated,
+                        &header,
+                        PoolSizing::GrowOnly,
+                    )?;
+                }
+            } else {
+                validate_stored_layout(target, output.len(), packet.len())?;
+            }
+
+            let end = options.check_archive_size(output.len() as u64 + packet.len() as u64)?;
+            if end > output.capacity() {
+                let growth_limit = if basis == PacketDeltaBasis::TwinningRaw {
+                    options.max_archive_size
+                } else {
+                    declared
+                };
+                let capacity = output
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(growth_limit)
+                    .max(end);
+                output
+                    .try_reserve_exact(capacity - output.len())
+                    .map_err(|_| invalid("cannot allocate reconstructed RSB"))?;
+            }
+            output.extend_from_slice(&packet);
+        }
+        if basis != PacketDeltaBasis::TwinningRaw {
+            if output.len() as u64 != target_view.packet_data_end {
+                return Err(invalid(
+                    "reconstructed packet range differs from target metadata",
+                ));
+            }
+            // validate_target_size admitted at most one partial alignment block.
+            output
+                .try_reserve_exact(declared - output.len())
+                .map_err(|_| invalid("cannot allocate final RSB padding"))?;
+            output.resize(declared, 0);
         }
         Ok(output)
     }
 }
 
-fn validate_stored_size(name: &str, actual: usize, expected: u32) -> Result<()> {
-    let expected = usize::try_from(expected)
-        .map_err(|_| invalid("target RSG length does not fit in memory"))?;
-    if actual != expected {
+fn validate_stored_layout(row: &RsgRecord, offset: usize, len: usize) -> Result<()> {
+    if offset != row.rsg_offset as usize || len != row.rsg_length as usize {
         return Err(invalid(format!(
-            "packet {name} reconstructed to {actual} bytes, target metadata declares {expected}"
+            "packet {} reconstructed at {offset} ({len} bytes), expected {} ({} bytes)",
+            row.name, row.rsg_offset, row.rsg_length
         )));
     }
     Ok(())

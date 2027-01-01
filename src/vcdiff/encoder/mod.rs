@@ -41,7 +41,7 @@ pub fn encode_with_options(
         VcdiffFormat::Standard => STANDARD_VERSION,
         VcdiffFormat::Interleaved => EXTENDED_VERSION,
     };
-    let mut output = Vec::with_capacity(target.len() / 2 + 32);
+    let mut output = Vec::with_capacity(32);
     output.extend_from_slice(&MAGIC);
     output.push(version);
     output.push(0); // Hdr_Indicator: default code table, no compressor/app header.
@@ -59,15 +59,19 @@ pub fn encode_with_options(
     write_varint(data.len(), &mut delta);
     write_varint(instructions.len(), &mut delta);
     write_varint(addresses.len(), &mut delta);
-    delta.extend_from_slice(&data);
-    delta.extend_from_slice(&instructions);
-    delta.extend_from_slice(&addresses);
+    let window_len = delta.len() + data.len() + instructions.len() + addresses.len();
 
     output.push(VCD_SOURCE);
     write_varint(source.len(), &mut output);
     write_varint(0, &mut output);
-    write_varint(delta.len(), &mut output);
+    write_varint(window_len, &mut output);
+    output
+        .try_reserve_exact(window_len)
+        .map_err(|_| invalid("cannot allocate VCDIFF delta"))?;
     output.extend_from_slice(&delta);
+    output.extend_from_slice(&data);
+    output.extend_from_slice(&instructions);
+    output.extend_from_slice(&addresses);
     Ok(output)
 }
 

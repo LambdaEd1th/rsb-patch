@@ -1,10 +1,12 @@
 mod apply;
+mod china;
 mod create;
 mod options;
+mod packet;
 mod raw_packet;
 mod view;
 
-pub use options::{ArchiveDecodeOptions, ArchiveEncodeOptions, PacketPatchMode};
+pub use options::{PacketDeltaBasis, PatchApplyOptions, PatchCreateOptions, PatchProfile};
 
 use crate::PatchError;
 

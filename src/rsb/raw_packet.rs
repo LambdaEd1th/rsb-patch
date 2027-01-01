@@ -12,20 +12,13 @@ use crate::Result;
 use super::invalid;
 
 const SUPPORTED_RSG_VERSION: u32 = 4;
-const INFORMATION_OFFSET: usize = 20;
-const GENERAL_OFFSET: usize = 24;
-const GENERAL_STORED_SIZE: usize = 28;
-const TEXTURE_OFFSET: usize = 40;
-const TEXTURE_STORED_SIZE: usize = 44;
+const INFORMATION_SIZE_FIELD_OFFSET: usize = 20;
+const GENERAL_OFFSET_FIELD: usize = 24;
+const GENERAL_STORED_SIZE_FIELD: usize = 28;
+const TEXTURE_OFFSET_FIELD: usize = 40;
+const TEXTURE_STORED_SIZE_FIELD: usize = 44;
 
-pub(super) fn delta_input(packet: &[u8], profile: Option<RsgProfile>) -> Result<Cow<'_, [u8]>> {
-    match profile {
-        Some(profile) if !packet.is_empty() => Ok(Cow::Owned(uncompress(packet, profile)?)),
-        _ => Ok(Cow::Borrowed(packet)),
-    }
-}
-
-pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
+pub(super) fn repack_packet(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     let header = read_header(raw, profile)?;
     let information_size = usize::try_from(header.information_size)
         .map_err(|_| invalid("RSG information size does not fit in memory"))?;
@@ -61,11 +54,20 @@ pub(super) fn compress(raw: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
         .map_err(|_| invalid("texture stored size exceeds u32"))?;
     output.extend_from_slice(&texture_stored);
 
-    LittleEndian::write_u32(&mut output[INFORMATION_OFFSET..], header.information_size);
-    LittleEndian::write_u32(&mut output[GENERAL_OFFSET..], general_offset);
-    LittleEndian::write_u32(&mut output[GENERAL_STORED_SIZE..], general_stored_size);
-    LittleEndian::write_u32(&mut output[TEXTURE_OFFSET..], texture_offset);
-    LittleEndian::write_u32(&mut output[TEXTURE_STORED_SIZE..], texture_stored_size);
+    LittleEndian::write_u32(
+        &mut output[INFORMATION_SIZE_FIELD_OFFSET..],
+        header.information_size,
+    );
+    LittleEndian::write_u32(&mut output[GENERAL_OFFSET_FIELD..], general_offset);
+    LittleEndian::write_u32(
+        &mut output[GENERAL_STORED_SIZE_FIELD..],
+        general_stored_size,
+    );
+    LittleEndian::write_u32(&mut output[TEXTURE_OFFSET_FIELD..], texture_offset);
+    LittleEndian::write_u32(
+        &mut output[TEXTURE_STORED_SIZE_FIELD..],
+        texture_stored_size,
+    );
     Ok(output)
 }
 
@@ -81,7 +83,7 @@ fn stored_section<'a>(header: &RsgHeader, part: RsgPart, data: &'a [u8]) -> Resu
     })
 }
 
-fn uncompress(packet: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
+pub(super) fn expand_packet(packet: &[u8], profile: RsgProfile) -> Result<Vec<u8>> {
     let header = read_header(packet, profile)?;
     let information_size = usize::try_from(header.information_size)
         .map_err(|_| invalid("RSG information size does not fit in memory"))?;

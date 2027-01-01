@@ -1,5 +1,5 @@
 use rsb_patch::{
-    ContainerDecodeOptions, PacketPatch, PatchError, RSB_PATCH_HEADER_SIZE, RSB_PATCH_MAGIC,
+    PacketPatchRecord, PatchError, PatchHeaderLayout, PatchReadLimits, RSB_PATCH_MAGIC,
     RSB_PATCH_MAGIC_BYTES, RSB_PATCH_PACKET_RECORD_SIZE, RsbPatch, md5_hash,
     vcdiff::{self, DecodeOptions, EncodeOptions},
 };
@@ -99,6 +99,11 @@ fn decodes_vcd_target_and_overlapping_copy() {
     // overlapping-target behavior required by RFC 3284.
     patch.extend_from_slice(&window(0x02, &[2, 0], 4, &[], &[20], &[0], None));
     assert_eq!(vcdiff::decode(&[], &patch).unwrap(), b"ababab");
+    // Both windows fit independently. Together they exceed the file budget.
+    assert!(matches!(
+        vcdiff::decode_with_options(&[], &patch, DecodeOptions::new(5)),
+        Err(PatchError::OutputLimitExceeded { limit: 5 })
+    ));
 }
 
 #[test]
@@ -133,21 +138,22 @@ fn rsb_patch_container_round_trip_uses_twinning_layout() {
     let information_delta = vcdiff::encode(information_before, information_after).unwrap();
     let packet_delta = vcdiff::encode(packet_before, packet_after).unwrap();
     let patch = RsbPatch {
-        all_after_size: 0x1234_5678,
-        before_hash: md5_hash(information_before),
-        information_patch: Some(information_delta.clone()),
-        packets: vec![
-            PacketPatch {
-                name: "PACKET_1".into(),
-                before_hash: md5_hash(packet_before),
-                patch: Some(packet_delta.clone()),
+        declared_target_size: 0x1234_5678,
+        source_metadata_md5: md5_hash(information_before),
+        metadata_delta: Some(information_delta.clone().into()),
+        records: vec![
+            PacketPatchRecord {
+                source_lookup_name: "PACKET_1".into(),
+                source_md5: md5_hash(packet_before),
+                delta: Some(packet_delta.clone().into()),
             },
-            PacketPatch {
-                name: "UNCHANGED".into(),
-                before_hash: md5_hash(b"same"),
-                patch: None,
+            PacketPatchRecord {
+                source_lookup_name: "UNCHANGED".into(),
+                source_md5: md5_hash(b"same"),
+                delta: None,
             },
         ],
+        ..RsbPatch::default()
     };
 
     let encoded = patch.to_bytes().unwrap();
@@ -163,7 +169,7 @@ fn rsb_patch_container_round_trip_uses_twinning_layout() {
     );
     assert_eq!(u32::from_le_bytes(encoded[40..44].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(encoded[44..48].try_into().unwrap()), 1);
-    let first_packet = RSB_PATCH_HEADER_SIZE + information_delta.len();
+    let first_packet = PatchHeaderLayout::Packed48.encoded_len() + information_delta.len();
     assert_eq!(
         u32::from_le_bytes(encoded[first_packet..first_packet + 4].try_into().unwrap()),
         1
@@ -179,28 +185,28 @@ fn rsb_patch_container_round_trip_uses_twinning_layout() {
         0
     );
 
-    let decoded = RsbPatch::read(encoded.as_slice()).unwrap();
+    let decoded = RsbPatch::parse(encoded.as_slice()).unwrap();
     assert_eq!(decoded, patch);
     assert_eq!(
-        decoded.apply_information(information_before).unwrap(),
+        decoded.apply_metadata(information_before).unwrap(),
         information_after
     );
     assert_eq!(
-        decoded.packets[0].apply(packet_before).unwrap(),
+        decoded.records[0].apply(packet_before).unwrap(),
         packet_after
     );
-    assert_eq!(decoded.packets[1].apply(b"same").unwrap(), b"same");
+    assert_eq!(decoded.records[1].apply(b"same").unwrap(), b"same");
 }
 
 #[test]
 fn rejects_bad_container_state_and_untrusted_output_size() {
     let patch = RsbPatch {
-        information_patch: Some(Vec::new()),
+        metadata_delta: Some(Vec::new().into()),
         ..RsbPatch::default()
     };
     assert!(matches!(
         patch.to_bytes(),
-        Err(PatchError::InconsistentPatchState { .. })
+        Err(PatchError::InconsistentDeltaState { .. })
     ));
 
     let delta = vcdiff::encode(&[], b"too large").unwrap();
@@ -213,20 +219,20 @@ fn rejects_bad_container_state_and_untrusted_output_size() {
 #[test]
 fn enforces_untrusted_container_allocation_limits() {
     let patch = RsbPatch {
-        information_patch: Some(vec![1, 2, 3]),
-        packets: vec![PacketPatch {
-            name: "PACKET".into(),
-            patch: Some(vec![4, 5, 6, 7]),
-            ..PacketPatch::default()
+        metadata_delta: Some(vec![1, 2, 3].into()),
+        records: vec![PacketPatchRecord {
+            source_lookup_name: "PACKET".into(),
+            delta: Some(vec![4, 5, 6, 7].into()),
+            ..PacketPatchRecord::default()
         }],
         ..RsbPatch::default()
     };
     let encoded = patch.to_bytes().unwrap();
 
     assert!(matches!(
-        RsbPatch::read_with_options(
+        RsbPatch::parse_with_limits(
             encoded.as_slice(),
-            ContainerDecodeOptions::new(0, usize::MAX, usize::MAX),
+            PatchReadLimits::new(0, usize::MAX, usize::MAX),
         ),
         Err(PatchError::ContainerLimitExceeded {
             field: "packet count",
@@ -235,10 +241,7 @@ fn enforces_untrusted_container_allocation_limits() {
         })
     ));
     assert!(matches!(
-        RsbPatch::read_with_options(
-            encoded.as_slice(),
-            ContainerDecodeOptions::new(1, 2, usize::MAX),
-        ),
+        RsbPatch::parse_with_limits(encoded.as_slice(), PatchReadLimits::new(1, 2, usize::MAX),),
         Err(PatchError::ContainerLimitExceeded {
             field: "delta size",
             limit: 2,
@@ -246,7 +249,7 @@ fn enforces_untrusted_container_allocation_limits() {
         })
     ));
     assert!(matches!(
-        RsbPatch::read_with_options(encoded.as_slice(), ContainerDecodeOptions::new(1, 4, 6),),
+        RsbPatch::parse_with_limits(encoded.as_slice(), PatchReadLimits::new(1, 4, 6),),
         Err(PatchError::ContainerLimitExceeded {
             field: "total delta size",
             limit: 6,
@@ -257,10 +260,10 @@ fn enforces_untrusted_container_allocation_limits() {
 
 #[test]
 fn verifies_md5_before_applying_a_patch() {
-    let patch = PacketPatch {
-        name: "PACKET".into(),
-        before_hash: md5_hash(b"expected"),
-        patch: None,
+    let patch = PacketPatchRecord {
+        source_lookup_name: "PACKET".into(),
+        source_md5: md5_hash(b"expected"),
+        delta: None,
     };
     assert!(matches!(
         patch.apply(b"different"),
@@ -272,15 +275,16 @@ fn verifies_md5_before_applying_a_patch() {
 fn preserves_a_full_width_packet_name() {
     let packet_name = "P".repeat(128);
     let patch = RsbPatch {
-        packets: vec![PacketPatch {
-            name: packet_name.clone(),
-            before_hash: md5_hash(&[]),
-            patch: None,
+        records: vec![PacketPatchRecord {
+            source_lookup_name: packet_name.clone(),
+            source_md5: md5_hash(&[]),
+            delta: None,
         }],
         ..RsbPatch::default()
     };
-    let decoded = RsbPatch::read(patch.to_bytes().unwrap().as_slice()).unwrap();
-    assert_eq!(decoded.packets[0].name, packet_name);
+    let bytes = patch.to_bytes().unwrap();
+    let decoded = RsbPatch::parse(&bytes).unwrap();
+    assert_eq!(decoded.records[0].source_lookup_name, packet_name);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,17 +366,17 @@ fn adler32(data: &[u8]) -> u32 {
 #[test]
 fn packet_names_round_trip_as_single_bytes_and_reject_unrepresentable_text() {
     let patch = |name: String| RsbPatch {
-        packets: vec![PacketPatch {
-            name,
+        records: vec![PacketPatchRecord {
+            source_lookup_name: name,
             ..Default::default()
         }],
         ..Default::default()
     };
     let original = patch("é".repeat(128));
     let bytes = original.to_bytes().unwrap();
-    let start = RSB_PATCH_HEADER_SIZE + 8;
+    let start = PatchHeaderLayout::Packed48.encoded_len() + 8;
     assert_eq!(&bytes[start..start + 128], &[0xe9; 128]);
-    assert_eq!(RsbPatch::read(&bytes[..]).unwrap(), original);
+    assert_eq!(RsbPatch::parse(&bytes[..]).unwrap(), original);
     assert!(matches!(
         patch("é".repeat(129)).to_bytes(),
         Err(PatchError::PacketNameTooLong { length: 129 })

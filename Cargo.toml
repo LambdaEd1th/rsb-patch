@@ -12,13 +12,17 @@ categories = ["compression", "encoding", "game-development"]
 
 [features]
 default = ["rsb"]
-rsb = ["dep:rsb-archive"]
+serde = ["dep:serde"]
+rsb = ["dep:rsb-archive", "dep:zlib-historic", "dep:zstd-native"]
 
 [dependencies]
 byteorder = "1.5.1"
 md-5 = "0.11.0"
 rsb-archive = { git = "https://github.com/LambdaEd1th/rsb-archive.git", rev = "a50666dfed4df8bf8878f2b45debe1fab94f9cad", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2.0.27"
+zlib-historic = { version = "0.1.0", optional = true }
+zstd-native = { version = "0.5.1", features = ["portable"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

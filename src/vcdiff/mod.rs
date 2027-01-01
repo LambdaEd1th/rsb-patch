@@ -17,7 +17,7 @@ pub use decoder::{decode, decode_stream, decode_with_options};
 pub use encoder::{encode, encode_stream, encode_with_options};
 pub use options::{DecodeOptions, EncodeOptions, VcdiffFormat};
 
-const MAGIC: [u8; 3] = [0xD6, 0xC3, 0xC4];
+pub(crate) const MAGIC: [u8; 3] = [0xD6, 0xC3, 0xC4];
 const STANDARD_VERSION: u8 = 0;
 const EXTENDED_VERSION: u8 = b'S';
 const VCD_DECOMPRESS: u8 = 0x01;
